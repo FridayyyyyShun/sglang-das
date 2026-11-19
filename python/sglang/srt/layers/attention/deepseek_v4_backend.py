@@ -5591,22 +5591,41 @@ class DeepseekV4AttnBackend(
                             torch.arange(lc, device=q.device)[None, :] >= lens,
                             -torch.inf,
                         )
-                    mask, ids = select_candidate_blocks(
-                        scores,
-                        lens,
-                        indexer.candidate_topk_blocks,
-                        indexer.candidate_block_size,
-                        return_block_ids=True,
+                    # LightOp initializes logits to -inf and only writes
+                    # [ks, ke), so future columns are already masked.
+                    from sglang.kernels.ops.attention.hcu_candidate_publish import (
+                        select_ids,
+                        supports,
                     )
-                    if publish[request].shape[1] == 0 and ids.shape[1] > 0:
-                        publish[request] = torch.empty(
-                            (publish_lens_cpu[request], ids.shape[1]),
-                            dtype=torch.int32,
-                            device=q.device,
+                    if supports(
+                        scores, lens, indexer.candidate_topk_blocks,
+                        indexer.candidate_block_size,
+                    ):
+                        if publish[request].shape[1] == 0:
+                            publish[request] = torch.empty(
+                                (publish_lens_cpu[request], indexer.candidate_topk_blocks),
+                                dtype=torch.int32,
+                                device=q.device,
+                            )
+                        select_ids(scores, lens, out=publish[request][pub_rows])
+                    else:
+                        mask, ids = select_candidate_blocks(
+                            scores,
+                            lens,
+                            indexer.candidate_topk_blocks,
+                            indexer.candidate_block_size,
+                            return_block_ids=True,
                         )
-                    if ids.shape[1] > 0:
-                        publish[request][pub_rows].copy_(ids)
-                    del scores, mask, ids
+                        if publish[request].shape[1] == 0 and ids.shape[1] > 0:
+                            publish[request] = torch.empty(
+                                (publish_lens_cpu[request], ids.shape[1]),
+                                dtype=torch.int32,
+                                device=q.device,
+                            )
+                        if ids.shape[1] > 0:
+                            publish[request][pub_rows].copy_(ids)
+                        del mask, ids
+                    del scores
                 elif consume is not None and blocks is None:
                     local_rows = slice(lo - start, hi - start)
                     request_rows = slice(lo - base, hi - base)
