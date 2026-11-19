@@ -419,7 +419,7 @@ def cp_all_gather_rerange_output(
         gather_index = getattr(forward_batch.attn_cp_metadata, "gather_index", None)
         if (
             chunk_large_output
-            and input_tensor.ndim == 2
+            and input_tensor.ndim >= 2
             and gather_index is None
             and not _use_inplace_cp_output(
                 input_tensor, input_tensor.shape[0] * cp_size, cp_size
@@ -435,9 +435,13 @@ def cp_all_gather_rerange_output(
                 _HCU_GATHER_CHUNK_THRESHOLD_BYTES
             ):
                 # Legacy shards already include CP padding; preserve every row.
-                return _gather_interleaved_tensor_chunked(
-                    input_tensor, cp_size, rows, rows, rows * cp_size
+                # DSPARK auxiliary states retain trailing layer dimensions.
+                # Flatten features for the existing bounded-scratch gather,
+                # then restore shape without a second full global allocation.
+                gathered = _gather_interleaved_tensor_chunked(
+                    input_tensor.flatten(1), cp_size, rows, rows, rows * cp_size
                 )
+                return gathered.view(rows * cp_size, *input_tensor.shape[1:])
         with use_symmetric_memory(
             get_parallel().attn_cp_group, disabled=not is_allocation_symmetric()
         ):
