@@ -1121,7 +1121,25 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
 
     def project_target_hidden(self, main_hidden: torch.Tensor) -> torch.Tensor:
         projected, _ = self.stages[0].main_proj(main_hidden)
-        return self.stages[0].main_norm(projected)
+        norm = self.stages[0].main_norm
+        if (
+            _is_hcu
+            and projected.dtype == torch.bfloat16
+            and projected.ndim == 2
+            and projected.is_contiguous()
+            and norm._forward_method == norm.forward_hip
+        ):
+            from sglang.srt.layers.layernorm import (
+                is_batch_invariant_mode_enabled,
+                op,
+            )
+
+            if not is_batch_invariant_mode_enabled():
+                # main_proj produced this private temporary; no reader needs its
+                # unnormalized values. Reuse the original HIP kernel and rounding.
+                op.rms_norm_opt(projected, projected, norm.weight.data, norm.variance_epsilon)
+                return projected
+        return norm(projected)
 
     def prepare_target_hidden_partial(self, feature_indices: List[int]) -> None:
         feature_indices = [int(index) for index in feature_indices]
