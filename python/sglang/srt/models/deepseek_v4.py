@@ -6043,6 +6043,10 @@ class DeepseekV4ForCausalLM(nn.Module):
         self.post_load_weights()
 
     def precompile_kernels_after_loading(self) -> None:
+        if _is_hcu:
+            from sglang.srt.layers.moe.hcu_prefill_normal_graph import reserve_for_model
+
+            reserve_for_model(self)
         from sglang.srt.layers.moe.mega_moe import (
             build_mega_moe_shared_weights,
             should_fuse_mega_moe_shared_experts,

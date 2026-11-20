@@ -1681,6 +1681,12 @@ class DeepseekV2MoE(nn.Module):
         forward_batch: ForwardBatch,
         input_ids_global: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        if _is_hcu:
+            from sglang.srt.layers.moe.hcu_prefill_normal_graph import maybe_forward
+
+            output = maybe_forward(self, hidden_states, forward_batch)
+            if output is not None:
+                return output
         shared_output = None
         sbo_enabled_flag = self._fuse_shared_experts_inside_sbo and not self.is_nextn
         sbo_overlap_dispatch_flag = (

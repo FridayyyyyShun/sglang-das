@@ -989,7 +989,16 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
         topk_weights: torch.Tensor,
         previous_event,
     ):
+        context = getattr(self, "_hcu_normal_graph_context", None)
+        if context is not None:
+            return context.dispatch(self, x, topk_ids, topk_weights, previous_event)
         buffer = self._get_buffer()
+        if getattr(buffer, "_hcu_fixed_dispatch_pending", False):
+            from sglang.srt.layers.moe.hcu_prefill_normal_graph import (
+                synchronize_normal_fallback,
+            )
+
+            synchronize_normal_fallback(buffer)
         (
             num_tokens_per_rank,
             num_tokens_per_rdma_rank,
@@ -1090,6 +1099,9 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
         return hidden_states
 
     def _combine_core(self, x: torch.Tensor, previous_event):
+        context = getattr(self, "_hcu_normal_graph_context", None)
+        if context is not None:
+            return context.combine(self, x, previous_event)
         buffer = self._get_buffer()
         _deepep_precompile_tp_barrier()
         combined_x, _, event = buffer.combine(

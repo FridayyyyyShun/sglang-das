@@ -1,0 +1,703 @@
+# SPDX-License-Identifier: Apache-2.0
+"""CP8/EP8 normal-mode MoE graphs with shared fixed-capacity storage.
+
+The original model method still owns router, shared-expert/SBO hooks and merge.
+Only the dispatcher/expert internals use the already validated vendor fused
+dispatch_scatter and combine_gather APIs. No signal-based GEMM overlap is used."""
+from contextlib import contextmanager
+from functools import lru_cache
+import json
+import os
+from pathlib import Path
+import time
+from types import SimpleNamespace
+
+
+import torch
+import triton
+import triton.language as tl
+
+MODE = os.environ.get("SGLANG_DV41_NORMAL_MOE_GRAPH", "off")
+if MODE not in ("off", "eager", "graph"):
+    raise ValueError("SGLANG_DV41_NORMAL_MOE_GRAPH must be off, eager or graph")
+AUDIT = os.environ.get("SGLANG_DV41_NORMAL_MOE_AUDIT_DIR")
+VERIFY_CALLS = int(os.environ.get("SGLANG_DV41_NORMAL_MOE_VERIFY_CALLS", "0"))
+MAX_M = int(os.environ.get("SGLANG_DV41_NORMAL_MOE_MAX_M", "4096"))
+if MAX_M not in (64, 992, 2048, 4096):
+    raise ValueError("Normal MoE max M must be a validated shape")
+SIZES = tuple(m for m in (64, 992, 2048, 4096) if m <= MAX_M)
+BUCKETED = os.environ.get("SGLANG_DV41_NORMAL_MOE_BUCKETED", "0") == "1"
+MULTI_REQUEST = os.environ.get("SGLANG_DV41_NORMAL_MOE_MULTI_REQUEST", "0") == "1"
+COMPACT_ACTIVATION = (
+    os.environ.get("SGLANG_DV41_NORMAL_MOE_COMPACT_ACTIVATION", "0") == "1"
+)
+TAIL_MULTI = os.environ.get("SGLANG_DV41_NORMAL_MOE_TAIL_MULTI", "0") == "1"
+EXTENDED_BATCHES = os.environ.get("SGLANG_DV41_NORMAL_MOE_EXTENDED_BATCHES", "0") == "1"
+# Exact CP8 tail shapes cover B5..B32, including non-power-of-two batches.
+# Larger shapes serve short cached queries in the ordinary MoE layers.
+# Capture coverage changes; GEMMs, routing and combine arithmetic do not.
+EXTENDED_SIZES = tuple(range(80, 513, 16)) + (
+    640,
+    768,
+    896,
+    1280,
+    1536,
+    1792,
+    2560,
+    3072,
+    3584,
+)
+# A comparison may reserve the same arena while enabling different subsets
+# of validated routes. Without an override, preserve the original capacity.
+RESERVE_MAX_M = int(os.environ.get("SGLANG_DV41_NORMAL_MOE_RESERVE_MAX_M", str(MAX_M)))
+if RESERVE_MAX_M not in (64, 992, 2048, 4096) or RESERVE_MAX_M < MAX_M:
+    raise ValueError("Normal MoE reserved max M must be validated and cover all routes")
+RESERVE_SIZES = tuple(m for m in (64, 992, 2048, 4096) if m <= RESERVE_MAX_M)
+# HIPC mode 1006 selects one expert per 128-row tile. A 64-row expert
+# boundary can leave the next expert's live rows unwritten.
+H, I, E, WORLD, TOPK, ALIGN = 5120, 2304, 48, 8, 6, 128
+_workspaces = {}
+
+
+def note_fixed_work(buffer):
+    """Track the last host-counter writer without blocking Graph execution.
+
+    The vendor normal notify kernel writes mapped host counters even with a
+    fixed receive capacity. A subsequent host-count dispatch resets/polls the
+    same counters on the CPU. Its stream dependency cannot order that CPU
+    reset against an outstanding Graph writer. Record a completion event and
+    wait only when actually returning to a host-count dispatch.
+    """
+    event = getattr(buffer, "_hcu_fixed_dispatch_event", None)
+    if event is None:
+        event = buffer._hcu_fixed_dispatch_event = torch.cuda.Event()
+    event.record(torch.cuda.current_stream())
+    buffer._hcu_fixed_dispatch_pending = True
+
+
+def synchronize_normal_fallback(buffer):
+    if getattr(buffer, "_hcu_fixed_dispatch_pending", False):
+        buffer._hcu_fixed_dispatch_event.synchronize()
+        buffer._hcu_fixed_dispatch_pending = False
+
+
+@triton.jit(do_not_specialize=["REAL"])
+def _copy_padded_input(X, Y, REAL, TOTAL: tl.constexpr, BLOCK: tl.constexpr):
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    value = tl.load(X + i, i < REAL, 0)
+    tl.store(Y + i, value, i < TOTAL)
+
+
+def bucket_size(rows):
+    if rows <= 0:
+        return None
+    if TAIL_MULTI and rows in (32, 48):
+        return rows
+    if rows in SIZES:
+        return rows
+    extra = tuple(m for m in EXTENDED_SIZES if m <= MAX_M) if EXTENDED_BATCHES else ()
+    if rows in extra:
+        return rows
+    if BUCKETED:
+        for size in sorted(set((64, 992, 1024, 2048, 4096) + extra)):
+            if rows <= size <= MAX_M and size * 8 <= rows * 9:
+                return size
+    return None
+
+
+@triton.jit
+def _block_counts(MI, C, N: tl.constexpr, GROUP: tl.constexpr):
+    group = tl.program_id(0) * GROUP + tl.arange(0, GROUP)
+    row = tl.arange(0, 64)
+    ids = tl.load(MI + group[:, None] * 64 + row[None, :], group[:, None] < N, -1)
+    tl.store(C + group, tl.sum((ids >= 0).to(tl.int32), 1), group < N)
+
+
+@triton.jit
+def _compact_live_rows(MI, COUNT, BANDS: tl.constexpr, BLOCK: tl.constexpr):
+    # Expert padding can contain empty 64-row bands before later live experts.
+    # Find the final live band without assuming a monotonic validity predicate.
+    band = tl.arange(0, BLOCK)
+    valid = tl.load(MI + band * 64, band < BANDS, -1) >= 0
+    end = tl.max(tl.where(valid, band + 1, 0), 0)
+    tl.store(COUNT, end * 64)
+
+
+def _audit(layer, m, kind, **values):
+    if AUDIT:
+        from sglang.srt.runtime_context import get_parallel
+
+        rank = get_parallel().tp_rank
+        directory = Path(AUDIT) / f"rank{rank}"
+        directory.mkdir(parents=True, exist_ok=True)
+        values.update(time_ns=time.time_ns(), layer=layer, local_m=m, rank=rank)
+        (directory / f"layer{layer}_m{m}_{kind}.json").write_text(
+            json.dumps(values, indent=2) + "\n"
+        )
+
+
+@lru_cache(None)
+def _supported_device(device):
+    p = torch.cuda.get_device_properties(device)
+    return p.gcnArchName.split(":")[0] == "gfx936" and p.multi_processor_count == 80
+
+
+def reserve_for_model(model):
+    """Charge persistent storage before the ordinary KV capacity calculation.
+
+    SGLang invokes the model's post-load precompile hook before profiling free
+    bytes for KV. A service must not allocate this persistent worst-case arena
+    from the activation headroom after that capacity has already been fixed.
+    The optional reserve-only flag lets a controlled A/B match KV capacity.
+    """
+    if MODE == "off" and os.environ.get("SGLANG_DV41_NORMAL_MOE_RESERVE", "0") != "1":
+        return
+    from sglang.srt.runtime_context import get_parallel
+
+    p = get_parallel()
+    if p.attn_cp_size != WORLD or p.moe_ep_size != WORLD:
+        return
+    config = getattr(model, "config", None)
+    if getattr(config, "model_type", None) != "deepseek_v41":
+        return
+    for module in model.modules():
+        expert = getattr(module, "experts", None)
+        if not getattr(expert, "use_hcu_w4a8_reference", False):
+            continue
+        device = expert.w13_weight.device
+        if not _supported_device(device.index):
+            return
+        if MAX_M == 4096:
+            from deep_ep import Buffer, Config
+            from sglang.srt.layers.moe.token_dispatcher.deepep import DeepEPConfig
+
+            config = DeepEPConfig.get_instance().normal_combine_config
+            if config is None:
+                config = Buffer.get_combine_config(WORLD)
+            required = Config(24, 4, 512, 6, 128).get_nvl_buffer_size_hint(H * 2, WORLD)
+            if config.get_nvl_buffer_size_hint(H * 2, WORLD) < required:
+                raise RuntimeError(
+                    "M4096 normal Graph needs the validated enlarged DeepEP NVL buffer; "
+                    "pass --deepep-config with 24 SMs and NVL receive capacity 512"
+                )
+        if device.index not in _workspaces:
+            arena = _workspaces[device.index] = _Workspace(device)
+            arena.mi.fill_(-1)
+            reserve_shapes = sorted(
+                set(RESERVE_SIZES)
+                | {32, 48}
+                | ({1024} if RESERVE_MAX_M >= 1024 else set())
+            )
+            if EXTENDED_BATCHES:
+                reserve_shapes = sorted(
+                    set(reserve_shapes)
+                    | {m for m in EXTENDED_SIZES if m <= RESERVE_MAX_M}
+                )
+            for m in reserve_shapes:
+                cap = triton.cdiv(WORLD * m * TOPK + E * (ALIGN - 1), ALIGN) * ALIGN
+                bands = cap // 64
+                _block_counts[(triton.cdiv(bands, 16),)](
+                    arena.mi, arena.counts, bands, 16, num_warps=4
+                )
+                if m >= 992:
+                    _compact_live_rows[(1,)](
+                        arena.mi, arena.compact_count, bands, triton.next_power_of_2(bands), num_warps=1
+                    )
+            _audit(
+                -1,
+                RESERVE_MAX_M,
+                "arena_reserve",
+                arena_bytes=arena.bytes,
+                before_kv_capacity_planning=True,
+                mode=MODE,
+                routing_max_m=MAX_M,
+                reserved_max_m=RESERVE_MAX_M,
+                counts_kernels_loaded=True,
+            )
+        return
+    raise RuntimeError(
+        "Normal MoE arena requested but no supported W4A8 expert module was found"
+    )
+
+
+class _Workspace:
+    """A single worst-case arena, plus small input/output buffers per M.
+
+    The bound covers all source tokens selecting all six experts on one rank.
+    It is independent of expected expert load. Sequential use is mandatory.
+    """
+
+    def __init__(self, device):
+        cap = triton.cdiv(WORLD * RESERVE_MAX_M * TOPK + E * (ALIGN - 1), ALIGN) * ALIGN
+        self.a = torch.empty((cap, H), device=device, dtype=torch.int8)
+        self.scale = torch.empty((cap, 1), device=device, dtype=torch.float32)
+        self.down = torch.empty((cap, H), device=device, dtype=torch.bfloat16)
+        self.mi = torch.empty((cap,), device=device, dtype=torch.int32)
+        self.oi = torch.empty(
+            (WORLD * RESERVE_MAX_M, TOPK), device=device, dtype=torch.int32
+        )
+        self.counts = torch.empty((cap // 64,), device=device, dtype=torch.int32)
+        self.compact_count = torch.empty((1,), device=device, dtype=torch.int32)
+        # Captures already share one sequential arena. Only the inputs may
+        # share storage across shapes: copy_ precedes replay on the same stream.
+        # Keep each shape's returned result independent of this input storage.
+        self.shared_input = (
+            torch.empty((RESERVE_MAX_M, H), device=device, dtype=torch.bfloat16)
+            if EXTENDED_BATCHES
+            and os.environ.get("SGLANG_DV41_NORMAL_MOE_SHARED_INPUT", "0") == "1"
+            else None
+        )
+        self.states = {}
+        # The arena already requires sequential use. Captured intermediates
+        # never escape: inputs and result live outside the private Graph pool.
+        # Share temporary storage across M as well as layers; otherwise dozens
+        # of new batch shapes retain independent pools after warmup.
+        self.shared_variant_pools = {}
+        self.active = False
+        self.bytes = sum(
+            t.numel() * t.element_size()
+            for t in (
+                self.a,
+                self.scale,
+                self.down,
+                self.mi,
+                self.oi,
+                self.counts,
+                self.compact_count,
+            )
+        )
+        if self.shared_input is not None:
+            self.bytes += self.shared_input.numel() * self.shared_input.element_size()
+
+    def state(self, m, count):
+        if not 0 < m <= RESERVE_MAX_M:
+            raise ValueError("Normal MoE Graph shape exceeds its reserved arena")
+        if m not in self.states:
+            self.states[m] = _Shape(self, m, count)
+        state = self.states[m]
+        if (count is None) != (state.count is None):
+            raise RuntimeError("Normal MoE Graph live-count contract changed")
+        if count is not None:
+            if count.dtype != state.count.dtype:
+                raise RuntimeError("Normal MoE Graph live-count dtype changed")
+            state.count.copy_(count)
+        return state
+
+
+class _Shape:
+    def __init__(self, arena, m, count):
+        self.m = m
+        self.cap = triton.cdiv(WORLD * m * TOPK + E * (ALIGN - 1), ALIGN) * ALIGN
+        self.a, self.down = arena.a[: self.cap], arena.down[: self.cap]
+        self.scale = arena.scale[: self.cap]
+        self.mi, self.oi = arena.mi[: self.cap], arena.oi[: WORLD * m]
+        self.counts = arena.counts[: self.cap // 64]
+        self.compact_count = arena.compact_count
+        # GEMM1 has consumed a/scale before activation writes q/scale.
+        # Activation has consumed gate before GEMM2 writes down.
+        self.q = self.a.view(-1)[: self.cap * I].view(self.cap, I)
+        self.gate = self.down.view(-1)[: self.cap * 2 * I].view(self.cap, 2 * I)
+        self.fixed = (
+            arena.shared_input[:m]
+            if arena.shared_input is not None
+            else torch.empty((m, H), device=arena.a.device, dtype=torch.bfloat16)
+        )
+        self.result = torch.empty_like(self.fixed)
+        self.count = count.clone() if count is not None else None
+        self.pool = torch.cuda.graph_pool_handle()
+        self.recv_ids = self.recv_weights = None
+
+    def dispatch(self, normal, x, ids, weights, previous):
+        from sglang.srt.layers.moe.token_dispatcher.deepep import DeepEPConfig
+
+        assert isinstance(x, tuple) and x[0].shape == (self.m, H)
+        assert x[0].dtype == torch.int8 and x[1].dtype == torch.float32
+        assert ids.shape == (self.m, TOPK) and ids.dtype == torch.int64
+        buffer = normal._get_buffer()
+        pr, pd, pe, mask, previous = buffer.get_dispatch_layout(
+            ids,
+            E * WORLD,
+            previous_event=previous,
+            async_finish=normal.async_finish,
+            allocate_on_comm_stream=previous is not None,
+        )
+        recv, self.recv_ids, self.recv_weights, counts, handle, event = (
+            buffer.dispatch_scatter(
+                x,
+                self.a,
+                self.oi,
+                self.scale,
+                self.mi,
+                topk_idx=ids,
+                topk_weights=weights,
+                num_tokens_per_rank=pr,
+                num_tokens_per_rdma_rank=pd,
+                num_tokens_per_expert=pe,
+                is_token_in_rank=mask,
+                expert_alignment=ALIGN,
+                config=DeepEPConfig.get_instance().normal_dispatch_config,
+                previous_event=previous,
+                async_finish=normal.async_finish,
+                allocate_on_comm_stream=previous is not None and normal.async_finish,
+                num_worst_tokens=WORLD * self.m,
+            )
+        )
+        # The token-major recv payload is intentionally not populated by the
+        # fused API. Only our expert branch may consume this dispatch output.
+        if counts is not None and not (isinstance(counts, list) and len(counts) == 0):
+            raise RuntimeError(
+                "Fixed-capacity dispatch unexpectedly returned host expert counts"
+            )
+        normal.handle = handle
+        return recv, self.recv_ids, self.recv_weights, counts, event
+
+    def experts(self, layer):
+        from deepgemm import m_grouped_w4a8_gemm_nt_contiguous_hipc as gemm
+        from lightop import fuse_silu_mul_clamp_quant_ep
+
+        gemm(
+            (self.a, self.scale),
+            (layer.w13_weight, layer.w13_weight_scale),
+            self.gate,
+            self.mi,
+        )
+        bands = self.cap // 64
+        if COMPACT_ACTIVATION and self.m >= 992:
+            from lightop import fuse_silu_mul_clamp_quant
+
+            _compact_live_rows[(1,)](self.mi, self.compact_count, bands, triton.next_power_of_2(bands), num_warps=1)
+            fuse_silu_mul_clamp_quant(
+                self.gate,
+                10.0,
+                output=self.q,
+                scales=self.scale,
+                num_local_tokens_tensor=self.compact_count,
+            )
+        else:
+            _block_counts[(triton.cdiv(bands, 16),)](
+                self.mi, self.counts, bands, 16, num_warps=4
+            )
+            fuse_silu_mul_clamp_quant_ep(
+                self.gate.view(bands, 64, 2 * I),
+                10.0,
+                self.counts,
+                64,
+                output=self.q.view(bands, 64, I),
+                scales=self.scale.view(bands, 64, 1),
+            )
+        gemm(
+            (self.q, self.scale),
+            (layer.w2_weight, layer.w2_weight_scale),
+            self.down,
+            self.mi,
+        )
+        return self.down
+
+    def combine(self, normal, x, previous):
+        from sglang.srt.layers.moe.token_dispatcher.deepep import DeepEPConfig
+
+        if x.data_ptr() != self.down.data_ptr() or tuple(x.shape) != tuple(
+            self.down.shape
+        ):
+            raise RuntimeError(
+                "Fixed-capacity MoE combine received an unexpected workspace"
+            )
+        result, _, event = normal._get_buffer().combine_gather(
+            x,
+            normal.handle,
+            self.oi,
+            self.recv_ids,
+            self.recv_weights,
+            config=DeepEPConfig.get_instance().normal_combine_config,
+            previous_event=previous,
+            async_finish=normal.async_finish,
+            allocate_on_comm_stream=previous is not None,
+        )
+        return result, event
+
+
+@contextmanager
+def _active(module, normal, arena, state):
+    if arena.active:
+        raise RuntimeError("Concurrent normal MoE Graph arena use is unsupported")
+    arena.active = True
+    module._hcu_normal_graph_active = True
+    normal._hcu_normal_graph_context = state
+    module.experts._hcu_normal_graph_context = state
+    try:
+        # Replay skips Python; restore normal mode and its LL layout outside
+        # the captured graph, including transitions from the bounded LL tail.
+        buffer = normal._get_buffer()
+        if buffer.runtime.get_num_rdma_ranks() != 1:
+            raise RuntimeError(
+                "Fixed-capacity normal Graph is validated for intranode EP8 only"
+            )
+        yield
+    finally:
+        normal._hcu_normal_graph_context = None
+        module.experts._hcu_normal_graph_context = None
+        state.recv_ids = state.recv_weights = None
+        module._hcu_normal_graph_active = False
+        arena.active = False
+
+
+def _shadow(
+    module, normal, state, batch, entry, reference_input=None, reference_batch=None
+):
+    rows = reference_input.shape[0] if reference_input is not None else state.m
+    result = state.result[:rows]
+    if entry.checked >= VERIFY_CALLS:
+        return result
+    candidate = result.clone()
+    # Leave the recursion guard in place while temporarily restoring the
+    # ordinary host-count, 256-aligned dispatch/scatter/GEMM/gather path.
+    normal._hcu_normal_graph_context = None
+    module.experts._hcu_normal_graph_context = None
+    try:
+        reference = module.forward_deepep(
+            reference_input if reference_input is not None else state.fixed,
+            reference_batch or batch,
+            input_ids_global=None,
+        ).clone()
+    finally:
+        normal._hcu_normal_graph_context = state
+        module.experts._hcu_normal_graph_context = state
+    torch.testing.assert_close(candidate, reference, rtol=0, atol=0)
+    if not bool(torch.isfinite(candidate).all()):
+        raise AssertionError("Nonfinite normal Graph output")
+    _audit(
+        module.layer_id,
+        state.m,
+        f"{entry.signature}_verify{entry.checked}",
+        passed=True,
+        route_signature=entry.signature,
+        full_output_bitwise=True,
+        original_alignment=256,
+        candidate_alignment=ALIGN,
+        input_norm=float(state.fixed.float().norm()),
+        note="Actual router, weights, shared expert and merge; full original eager reference",
+    )
+    entry.checked += 1
+    result.copy_(candidate)
+    return result
+
+
+def maybe_forward(module, hidden, forward_batch):
+    # Both wrappers recursively invoke the unmodified method with deliberately
+    # minimal static metadata. Reject either recursion before reading requests.
+    if (
+        MODE == "off"
+        or getattr(module, "_hcu_normal_graph_active", False)
+        or getattr(module, "_tail_graph_active", False)
+    ):
+        return None
+    from sglang.srt.runtime_context import get_parallel, get_exec
+    from sglang.srt.eplb.expert_distribution import (
+        get_global_expert_distribution_recorder,
+        _ExpertDistributionRecorderNoop,
+    )
+
+    from sglang.srt.models.deepseek_common.amd.deepseek_v2_hip_moe import (
+        batch_has_images,
+    )
+
+    p = get_parallel()
+    # Preserve the single-request LL tail. Multi-request tails keep normal
+    # dispatch/combine arithmetic; only their capture coverage changes.
+    layer_id = module.layer_id
+    if not 3 <= layer_id < 21:
+        if (
+            not TAIL_MULTI
+            or not 21 <= layer_id < 40
+            or forward_batch is None
+            or not 2 <= forward_batch.batch_size <= (32 if EXTENDED_BATCHES else 4)
+            or hidden.shape != (16 * forward_batch.batch_size, H)
+        ):
+            return None
+    if (
+        forward_batch is None
+        or not forward_batch.forward_mode.is_context_parallel_extend()
+        or (forward_batch.batch_size != 1 and not MULTI_REQUEST)
+        or p.attn_cp_size != WORLD
+        or p.moe_ep_size != WORLD
+        or hidden.ndim != 2
+        or bucket_size(hidden.shape[0]) is None
+        or hidden.shape[1] != H
+        or hidden.dtype != torch.bfloat16
+        or not hidden.is_cuda
+        or not hidden.is_contiguous()
+        or not _supported_device(hidden.device.index)
+        or getattr(forward_batch, "hcu_moe_valid_token_mask", None) is not None
+        or getattr(module, "is_nextn", False)
+        or not getattr(module.gate, "is_deepseek_v4", False)
+        or getattr(module, "is_hash", False)
+        or (module.gate.e_score_correction_bias_vl is not None
+            and batch_has_images(forward_batch))
+        or module.num_experts != E * WORLD
+        or get_exec().moe.enable_eplb
+        or not isinstance(
+            get_global_expert_distribution_recorder(), _ExpertDistributionRecorderNoop
+        )
+        or not getattr(module.experts, "use_hcu_w4a8_reference", False)
+        or getattr(module, "_shared_expert_input_quant_args", None) is not None
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        return None
+    expert = module.experts
+    inspected = getattr(module, "_hcu_normal_eligibility_shapes", None)
+    if inspected is None:
+        inspected = module._hcu_normal_eligibility_shapes = set()
+    if hidden.shape[0] not in inspected:
+        inspected.add(hidden.shape[0])
+        _audit(
+            module.layer_id,
+            hidden.shape[0],
+            "eligibility",
+            w13_scale_shape=list(expert.w13_weight_scale.shape),
+            w2_scale_shape=list(expert.w2_weight_scale.shape),
+            padded_intermediate=expert.w4a8_padded_intermediate_size,
+            activation=expert.moe_runner_config.activation,
+            swiglu_limit=expert.moe_runner_config.swiglu_limit,
+        )
+    if (
+        expert.moe_runner_config.activation != "silu"
+        or expert.moe_runner_config.swiglu_limit != 10.0
+        or tuple(expert.w13_weight_scale.shape) != (E, 2 * I, 1)
+        or tuple(expert.w2_weight_scale.shape) != (E, H, 1)
+        or expert.w4a8_padded_intermediate_size != I
+    ):
+        return None
+    inners = getattr(expert.dispatcher, "_inners", [])
+    if len(inners) != 1 or not hasattr(inners[0], "_normal_dispatcher"):
+        raise RuntimeError(
+            "Normal MoE Graph requires TBO disabled and a normal dispatcher"
+        )
+    inner, normal = inners[0], inners[0]._normal_dispatcher
+    if inner._get_impl() is not normal:
+        return None
+    if normal.router_topk != TOPK or not normal.quant_config.get(
+        "hcu_w4a8_int8_dispatch", False
+    ):
+        return None
+    count = forward_batch.moe_num_token_non_padded()
+    padded_m = bucket_size(hidden.shape[0])
+    if padded_m != hidden.shape[0] and count is None:
+        # Only layouts whose real rows form a prefix have a valid scalar.
+        # Do not invent a count for a gathered/irregular layout.
+        return None
+    if count is not None and (count.device != hidden.device or count.numel() != 1):
+        raise RuntimeError("Normal MoE Graph expects a device scalar live-token count")
+    key = hidden.device.index
+    if key not in _workspaces:
+        _workspaces[key] = _Workspace(hidden.device)
+    arena = _workspaces[key]
+    if arena.active:
+        raise RuntimeError("Concurrent normal MoE Graph arena use is unsupported")
+    state = arena.state(padded_m, count)
+    if padded_m == hidden.shape[0]:
+        state.fixed.copy_(hidden)
+    else:
+        _copy_padded_input[(triton.cdiv(state.fixed.numel(), 4096),)](
+            hidden, state.fixed, hidden.numel(), state.fixed.numel(), 4096
+        )
+    entries = getattr(module, "_hcu_normal_graph_entries", None)
+    if entries is None:
+        entries = module._hcu_normal_graph_entries = {}
+    signature = "fixed"
+    graph_key = (state.m, signature)
+    # Only private intermediates use this pool. Each shape's inputs and returned
+    # result live outside it, and the arena already enforces sequential use.
+    pools = arena.shared_variant_pools
+    if signature not in pools:
+        pools[signature] = torch.cuda.graph_pool_handle()
+    batch = SimpleNamespace(
+        forward_mode=forward_batch.forward_mode,
+        moe_num_token_non_padded=lambda: state.count,
+        contains_image_inputs=lambda: False,
+        hcu_moe_valid_token_mask=None,
+    )
+    with _active(module, normal, arena, state):
+
+        def original():
+            return module.forward_deepep(state.fixed, batch, input_ids_global=None)
+
+        if MODE == "eager":
+            state.result.copy_(original())
+            note_fixed_work(normal._get_buffer())
+            entry = entries.setdefault(
+                graph_key, SimpleNamespace(checked=0, signature=signature)
+            )
+            return _shadow(module, normal, state, batch, entry, hidden, forward_batch)
+        entry = entries.get(graph_key)
+        if entry is None:
+            original()
+            reference = original().clone()
+            torch.cuda.synchronize()
+            before = torch.cuda.memory_allocated()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, pool=pools[signature]):
+                value = original()
+                state.result.copy_(value)
+                del value
+            # Keep the returned buffer outside the pool and release temporary
+            # recv metadata; later layer captures may reuse pool allocations.
+            state.recv_ids = state.recv_weights = None
+            graph.replay()
+            try:
+                torch.testing.assert_close(state.result, reference, atol=0, rtol=0)
+            except AssertionError:
+                # Preserve a bounded real-input reproducer before fail-fast.
+                # Never relax the numerical check or let ranks choose different
+                # fallback paths for a rank-synchronous MoE collective.
+                if AUDIT:
+                    from sglang.srt.runtime_context import get_parallel
+
+                    directory = Path(AUDIT) / f"rank{get_parallel().tp_rank}"
+                    directory.mkdir(parents=True, exist_ok=True)
+                    gate = getattr(module, "gate", None)
+                    weight = getattr(gate, "weight", None)
+                    torch.save(
+                        dict(
+                            input=state.fixed.cpu(),
+                            reference=reference.cpu(),
+                            candidate=state.result.cpu(),
+                            router_weight=(
+                                weight.cpu()
+                                if isinstance(weight, torch.Tensor)
+                                else None
+                            ),
+                            count=(
+                                state.count.cpu() if state.count is not None else None
+                            ),
+                            layer=module.layer_id,
+                            signature=signature,
+                        ),
+                        directory
+                        / f"capture_failure_layer{module.layer_id}_m{state.m}.pt",
+                    )
+                raise
+            entry = entries[graph_key] = SimpleNamespace(
+                graph=graph, checked=0, replays=1, signature=signature
+            )
+            _audit(
+                module.layer_id,
+                state.m,
+                "capture_" + signature,
+                passed=True,
+                route_signature=signature,
+                fixed_capacity=state.cap,
+                arena_bytes=arena.bytes,
+                allocation_delta_bytes=torch.cuda.memory_allocated() - before,
+                allocated_bytes=torch.cuda.memory_allocated(),
+                reserved_bytes=torch.cuda.memory_reserved(),
+                pool_shared_by_shape=True,
+                external_return_buffer=True,
+                pool_shared_across_shapes=True,
+                pool_id=list(graph.pool()),
+                preserves_router_shared_expert_sbo=True,
+            )
+        else:
+            entry.graph.replay()
+            entry.replays += 1
+        note_fixed_work(normal._get_buffer())
+        return _shadow(module, normal, state, batch, entry, hidden, forward_batch)

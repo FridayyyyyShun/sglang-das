@@ -1500,6 +1500,9 @@ class DeepEPMoE(FusedMoE):
         self,
         dispatch_output: DeepEPNormalDispatchOutput,
     ):
+        context = getattr(self, "_hcu_normal_graph_context", None)
+        if context is not None:
+            return context.experts(self)
         if getattr(self, "use_hcu_w4a8_reference", False) and _use_w4a8_contiguous_hipc:
             from deepgemm import m_grouped_w4a8_gemm_nt_contiguous_hipc
             from lightop import fuse_silu_mul_clamp_quant, fuse_silu_mul_quant
