@@ -7452,6 +7452,8 @@ class DeepseekV4AttnBackend(
         compressed_valid_count = None
         selected_topk = False
         compressed_topk = None
+        c2_prefix_key = None
+        reuse_c2_prefix = False
         if compress_ratio == 0:
             workspace = self.sparse_prefill_workspace.get(
                 cache.swa_token_ids.shape[0], release_before_grow=compact_workspace
@@ -7492,11 +7494,32 @@ class DeepseekV4AttnBackend(
                             topk=compressed_topk,
                         )
                     )
+            c2_version = None
+            if (
+                selected_topk
+                and compress_ratio == 2
+                and envs.SGLANG_HCU_DSV41_C2_KV_PREFIX_REUSE.get()
+                and is_cp_cache_layer_split_deepseek_v4_pool(token_to_kv_pool)
+            ):
+                c2_version = token_to_kv_pool.get_c2_full_read_version(layer_id)
             n_compressed = flat_token_ids.shape[0]
             workspace = self.sparse_prefill_workspace.get(
                 n_compressed + cache.swa_token_ids.shape[0],
                 release_before_grow=compact_workspace,
+                preserve_compressed_prefix=c2_version is not None,
             )
+            if c2_version is not None:
+                c2_prefix_key = (
+                    cache.c2_prefix_identity,
+                    id(token_to_kv_pool),
+                    c2_version,
+                    id(flat_token_ids),
+                    torch.cuda.current_stream(q.device).cuda_stream,
+                )
+                reuse_c2_prefix = (
+                    self.sparse_prefill_workspace.c2_prefix_key == c2_prefix_key
+                )
+                self.sparse_prefill_workspace.c2_prefix_key = None
             compressed_slice = workspace[:n_compressed]
             swa_slice = workspace[n_compressed:]
 
@@ -7505,13 +7528,25 @@ class DeepseekV4AttnBackend(
             swa_token_ids = token_to_kv_pool.remap_flat_token_ids_for_read(
                 layer_id, swa_token_ids, family="swa"
             )
-            if flat_token_ids is not None:
+            if flat_token_ids is not None and not reuse_c2_prefix:
                 flat_token_ids = token_to_kv_pool.remap_flat_token_ids_for_read(
                     layer_id, flat_token_ids, family="extra"
                 )
 
         swa_k_layout = token_to_kv_pool.get_swa_key_layout()
-        if selected_topk:
+        if c2_prefix_key is not None:
+            if not reuse_c2_prefix:
+                from lightop import dequantize_k_cache_paged_hcu
+
+                # Padded logical rows can map to -1. Attention never reads them.
+                dequantize_k_cache_paged_hcu(
+                    extra_k_cache.view(torch.uint8),
+                    flat_token_ids.clamp_min(0),
+                    compressed_slice,
+                    extra_page_size,
+                    fp8_fnuz=fp8_dtype == torch.float8_e4m3fnuz,
+                )
+        elif selected_topk:
             from lightop.kvcache import dsv4_dequantize_sparse_topk_out
 
             compressed_valid_count = dsv4_dequantize_sparse_topk_out(
@@ -7568,6 +7603,7 @@ class DeepseekV4AttnBackend(
                 out=swa_slice,
                 layout=swa_k_layout,
             )
+        self.sparse_prefill_workspace.c2_prefix_key = c2_prefix_key
         kv = workspace
 
         if cos_sin_cache is not None:

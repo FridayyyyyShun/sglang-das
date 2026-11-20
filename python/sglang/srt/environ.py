@@ -1195,6 +1195,7 @@ class Envs:
     SGLANG_OPT_DSV41_SMALL_OP_FUSION = EnvBool(False)
     # Eager HCU C1/C2 keeps a compact layout; opt in to TopK-union dequantization.
     SGLANG_DSV41_PREFILL_TOPK_KV_WORKSPACE = EnvBool(True)
+    SGLANG_HCU_DSV41_C2_KV_PREFIX_REUSE = EnvBool(False)
     # Use LightOp pointwise/geometry/output fusion; GEMMs and scorer stay unchanged.
     SGLANG_HCU_PREFILL_SPARSE_FUSION = EnvBool(True)
     SGLANG_USE_FAST_HADAMARD_TRANSFORM = EnvBool(False)
