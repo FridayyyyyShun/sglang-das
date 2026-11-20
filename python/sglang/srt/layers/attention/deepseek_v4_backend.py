@@ -4253,9 +4253,55 @@ class DeepseekV4AttnBackend(
                 )
                 compressor_input = x
             else:
-                compressor_input = cp_materialize_global_token_order(
-                    x.contiguous(), forward_batch, torch.cuda.current_stream()
-                )[:total]
+                from contextlib import nullcontext
+
+                x_cp = x.contiguous()
+                borrow = nullcontext(None)
+                if _is_hcu and keep is None and os.environ.get(
+                    "SGLANG_DV41_CP_GATHER_REUSE_MOE_ARENA", "0"
+                ) == "1":
+                    from sglang.srt.layers.attention.dsa.utils import (
+                        is_dsa_prefill_cp_round_robin_split,
+                    )
+                    from sglang.srt.layers.cp.utils import enable_cp_v2
+                    from sglang.srt.layers.dp_attention import is_allocation_symmetric
+                    from sglang.srt.distributed.device_communicators.pynccl_allocator import (
+                        is_symmetric_memory_enabled,
+                    )
+                    from sglang.srt.batch_overlap.two_batch_overlap import is_tbo_enabled
+                    from sglang.srt.layers.moe.hcu_prefill_normal_graph import (
+                        reusable_cp_gather_workspace,
+                    )
+
+                    if (
+                        not enable_cp_v2()
+                        and is_dsa_prefill_cp_round_robin_split()
+                        and not is_tbo_enabled()
+                        and getattr(cp_meta, "gather_index", None) is None
+                        and not (is_allocation_symmetric() and is_symmetric_memory_enabled())
+                    ):
+                        borrow = reusable_cp_gather_workspace(
+                            x_cp, get_parallel().attn_cp_size
+                        )
+                with borrow as workspace:
+                    if workspace is None:
+                        compressor_input = cp_materialize_global_token_order(
+                            x_cp, forward_batch, torch.cuda.current_stream()
+                        )[:total]
+                    else:
+                        from sglang.srt.layers.utils.hcu_cp_utils import (
+                            cp_all_gather_rerange_output,
+                        )
+
+                        gathered = cp_all_gather_rerange_output(
+                            x_cp, get_parallel().attn_cp_size, forward_batch,
+                            torch.cuda.current_stream(), output_buffer=workspace,
+                        )[:total]
+                        # Keep the original global GEMM rows and private result.
+                        projected = layer.compressor.project(gathered)
+                        compressor_input = x
+                        del gathered
+                del workspace, x_cp
             out_loc_rows = None
             if _is_hcu and keep is not None:
                 if tail is None:

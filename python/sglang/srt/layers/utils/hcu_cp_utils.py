@@ -383,7 +383,7 @@ def cp_all_gather_rerange_finish(handle):
 
 
 def cp_all_gather_rerange_output(
-    input_tensor, cp_size, forward_batch, stream, *, chunk_large_output=False
+    input_tensor, cp_size, forward_batch, stream, *, chunk_large_output=False, output_buffer=None
 ):
     """
     # for in-seq-split
@@ -419,6 +419,7 @@ def cp_all_gather_rerange_output(
         gather_index = getattr(forward_batch.attn_cp_metadata, "gather_index", None)
         if (
             chunk_large_output
+            and output_buffer is None
             and input_tensor.ndim >= 2
             and gather_index is None
             and not _use_inplace_cp_output(
@@ -442,12 +443,23 @@ def cp_all_gather_rerange_output(
                     input_tensor.flatten(1), cp_size, rows, rows, rows * cp_size
                 )
                 return gathered.view(rows * cp_size, *input_tensor.shape[1:])
-        with use_symmetric_memory(
-            get_parallel().attn_cp_group, disabled=not is_allocation_symmetric()
-        ):
-            output_tensor = input_tensor.new_empty(
-                (input_tensor.shape[0] * cp_size, *input_tensor.shape[1:]),
+        if output_buffer is None:
+            with use_symmetric_memory(
+                get_parallel().attn_cp_group, disabled=not is_allocation_symmetric()
+            ):
+                output_tensor = input_tensor.new_empty(
+                    (input_tensor.shape[0] * cp_size, *input_tensor.shape[1:]),
+                )
+        else:
+            # The caller owns the destination until all consumers finish reading.
+            assert gather_index is None
+            assert output_buffer.shape == (
+                input_tensor.shape[0] * cp_size, *input_tensor.shape[1:]
             )
+            assert output_buffer.dtype == input_tensor.dtype
+            assert output_buffer.device == input_tensor.device
+            assert output_buffer.is_contiguous()
+            output_tensor = output_buffer
         attn_cp_all_gather_into_tensor(
             output_tensor,
             input_tensor,
@@ -458,6 +470,7 @@ def cp_all_gather_rerange_output(
             return output_tensor[gather_index]
         return _interleave_cp_output(output_tensor, cp_size)
 
+    assert output_buffer is None, "External CP destination requires round-robin layout"
     # TODO: Do we need to remove the padding here?
     bs_seq_len, hidden_size = input_tensor.shape
     output_tensor = cp_all_gather_reorganized_into_tensor(

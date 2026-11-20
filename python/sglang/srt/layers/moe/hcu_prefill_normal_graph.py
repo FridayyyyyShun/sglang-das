@@ -57,6 +57,94 @@ RESERVE_SIZES = tuple(m for m in (64, 992, 2048, 4096) if m <= RESERVE_MAX_M)
 # boundary can leave the next expert's live rows unwritten.
 H, I, E, WORLD, TOPK, ALIGN = 5120, 2304, 48, 8, 6, 128
 _workspaces = {}
+REUSE_MASKED = os.environ.get("SGLANG_DV41_NORMAL_MOE_FALLBACK_REUSE", "0") == "1"
+REUSE_CP = os.environ.get("SGLANG_DV41_CP_GATHER_REUSE_MOE_ARENA", "0") == "1"
+
+
+@contextmanager
+def _arena_use(arena):
+    if arena.active:
+        raise RuntimeError("Concurrent normal MoE Graph arena use is unsupported")
+    arena.active = True
+    complete = False
+    try:
+        ordered = REUSE_MASKED or REUSE_CP
+        stream = torch.cuda.current_stream(arena.down.device) if ordered else None
+        event = getattr(arena, "_borrow_event", None)
+        if ordered and event is not None and arena._borrow_stream != stream.cuda_stream:
+            stream.wait_event(event)
+        yield
+        complete = True
+    finally:
+        try:
+            if complete and ordered:
+                if event is None:
+                    event = arena._borrow_event = torch.cuda.Event()
+                event.record(stream)
+                arena._borrow_stream = stream.cuda_stream
+        finally:
+            arena.active = False
+
+
+def _borrow_candidate(x, rows):
+    arena = _workspaces.get(x.device.index)
+    if (
+        arena is None
+        or arena.active
+        or torch.cuda.is_current_stream_capturing()
+        or x.ndim != 2
+        or x.shape[1] != H
+        or x.dtype != torch.bfloat16
+        or not x.is_contiguous()
+        or not 0 < rows <= arena.down.shape[0]
+        or x.untyped_storage().data_ptr() == arena.down.untyped_storage().data_ptr()
+    ):
+        return None
+    return arena
+
+
+@contextmanager
+def reusable_masked_workspace(layer, x, padded_m):
+    if not REUSE_MASKED:
+        yield None
+        return
+    if (
+        tuple(layer.w13_weight_scale.shape) != (E, 2 * I, 1)
+        or tuple(layer.w2_weight_scale.shape) != (E, H, 1)
+        or layer.w4a8_padded_intermediate_size != I
+    ):
+        yield None
+        return
+    rows = E * padded_m
+    arena = _borrow_candidate(x, rows)
+    if arena is None:
+        yield None
+        return
+    with _arena_use(arena):
+        if not getattr(arena, "masked_borrow_audited", False):
+            arena.masked_borrow_audited = True
+            _audit(-1, x.shape[0], "masked_workspace", rows=rows,
+                   borrowed_bytes=rows * H * 2, return_storage_independent=True)
+        yield arena.down[:rows].view(E, padded_m, H)
+
+
+@contextmanager
+def reusable_cp_gather_workspace(x, cp_size):
+    if not REUSE_CP or cp_size != WORLD:
+        yield None
+        return
+    rows = x.shape[0] * cp_size
+    arena = _borrow_candidate(x, rows)
+    if arena is None:
+        yield None
+        return
+    with _arena_use(arena):
+        if not getattr(arena, "cp_borrow_audited", False):
+            arena.cp_borrow_audited = True
+            _audit(-1, x.shape[0], "cp_gather_workspace", rows=rows,
+                   borrowed_bytes=rows * H * 2,
+                   lifetime="until_compressor_projection_completes")
+        yield arena.down[:rows]
 
 
 def note_fixed_work(buffer):
@@ -418,27 +506,23 @@ class _Shape:
 
 @contextmanager
 def _active(module, normal, arena, state):
-    if arena.active:
-        raise RuntimeError("Concurrent normal MoE Graph arena use is unsupported")
-    arena.active = True
-    module._hcu_normal_graph_active = True
-    normal._hcu_normal_graph_context = state
-    module.experts._hcu_normal_graph_context = state
-    try:
-        # Replay skips Python; restore normal mode and its LL layout outside
-        # the captured graph, including transitions from the bounded LL tail.
-        buffer = normal._get_buffer()
-        if buffer.runtime.get_num_rdma_ranks() != 1:
-            raise RuntimeError(
-                "Fixed-capacity normal Graph is validated for intranode EP8 only"
-            )
-        yield
-    finally:
-        normal._hcu_normal_graph_context = None
-        module.experts._hcu_normal_graph_context = None
-        state.recv_ids = state.recv_weights = None
-        module._hcu_normal_graph_active = False
-        arena.active = False
+    with _arena_use(arena):
+        module._hcu_normal_graph_active = True
+        normal._hcu_normal_graph_context = state
+        module.experts._hcu_normal_graph_context = state
+        try:
+            # Graph replay skips these Python mode/layout transitions.
+            buffer = normal._get_buffer()
+            if buffer.runtime.get_num_rdma_ranks() != 1:
+                raise RuntimeError(
+                    "Fixed-capacity normal Graph is validated for intranode EP8 only"
+                )
+            yield
+        finally:
+            normal._hcu_normal_graph_context = None
+            module.experts._hcu_normal_graph_context = None
+            state.recv_ids = state.recv_weights = None
+            module._hcu_normal_graph_active = False
 
 
 def _shadow(
