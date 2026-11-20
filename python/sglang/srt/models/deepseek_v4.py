@@ -2549,31 +2549,39 @@ class MQALayer(MqaAttentionBase):
                     forward_batch=forward_batch,
                 )
             elif use_cp:
-                # every rank writes the whole chunk's window KV with the fused fp32 store
+                # Store native global KV, or send packed rows to the LayerSplit owner.
                 if qkv_a is not None:
                     kv = qkv_a[..., self.q_lora_rank :]
                 else:
                     kv, _ = self.wkv(x_linear)
-                kv = cp_materialize_global_token_order(
-                    kv.contiguous(),
-                    forward_batch,
-                    torch.cuda.current_stream(),
+                from sglang.srt.layers.utils.hcu_swa_packed_cp import maybe_store
+
+                packed = _is_hcu and maybe_store(
+                    kv, positions, forward_batch, attn_backend,
+                    get_token_to_kv_pool(), self.layer_id,
+                    self.kv_norm.weight.data, self.eps, self.freqs_cis,
                 )
-                tail = attn_backend.forward_metadata.late_layer_tail
-                global_positions = (
-                    tail.pos_global
-                    if tail is not None
-                    else forward_batch.positions[: kv.shape[0]]
-                )
-                get_token_to_kv_pool().set_swa_key_buffer_radix_fused_norm_rope(
-                    layer_id=self.layer_id,
-                    swa_loc=attn_backend.get_swa_out_cache_loc(forward_batch),
-                    kv=kv,
-                    kv_weight=self.kv_norm.weight.data,
-                    eps=self.eps,
-                    freqs_cis=self.freqs_cis,
-                    positions=global_positions,
-                )
+                if not packed:
+                    kv = cp_materialize_global_token_order(
+                        kv.contiguous(),
+                        forward_batch,
+                        torch.cuda.current_stream(),
+                    )
+                    tail = attn_backend.forward_metadata.late_layer_tail
+                    global_positions = (
+                        tail.pos_global
+                        if tail is not None
+                        else forward_batch.positions[: kv.shape[0]]
+                    )
+                    get_token_to_kv_pool().set_swa_key_buffer_radix_fused_norm_rope(
+                        layer_id=self.layer_id,
+                        swa_loc=attn_backend.get_swa_out_cache_loc(forward_batch),
+                        kv=kv,
+                        kv_weight=self.kv_norm.weight.data,
+                        eps=self.eps,
+                        freqs_cis=self.freqs_cis,
+                        positions=global_positions,
+                    )
                 kv = None
             elif in_replay_tail_graph():
                 assert not fuse_q_rope
