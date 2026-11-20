@@ -5581,11 +5581,43 @@ class DeepseekV4AttnBackend(
             if count:
                 requests.append((request, lc, offset, offset + count))
             offset += count
-        step = (
-            min(rows_per_chunk, 65535)
-            if candidate_blocks is not None
-            else rows_per_chunk
-        )
+        step = rows_per_chunk
+        if candidate_blocks is not None:
+            step = min(step, 65535)
+        elif step >= 32:
+            # The dense LightOp kernel scores 32 Q rows per tile. Round down
+            # within the logits budget; keep small budgets and the real tail.
+            step = step // 32 * 32
+        from sglang.kernels.ops.attention import hcu_candidate_token_topk as token_topk
+
+        reuse_limit = 0
+        if (
+            token_topk.ENABLED
+            and publish is not None
+            and candidate_blocks is None
+            and topk == 512
+            and len(q_lens_cpu) == 1
+            and 98304 <= lc_per_req[0] <= 131072
+            and indexer.candidate_topk_blocks == 2048
+            and indexer.candidate_block_size == 8
+            and q.shape[1:] == (32, 128)
+            and q.dtype == torch.bfloat16
+            and q.is_contiguous()
+            and weights.shape == (offset, 32)
+            and weights.is_contiguous()
+            and weights.dtype == torch.float32
+            and kv[1].numel() == lc_per_req[0]
+            and kv[1].dtype == torch.int32
+            and kv[1].is_contiguous()
+            and compress_lens.is_contiguous()
+            and ks.is_contiguous()
+        ):
+            from sglang.kernels.ops.attention.hcu_candidate_publish import ENABLED
+
+            if ENABLED:
+                step, reuse_limit = token_topk.tile_limits(
+                    offset, width, rows_per_chunk, step
+                )
         for start in range(0, offset, step):
             end = min(start + step, offset)
             rows = slice(start, end)
@@ -5614,6 +5646,7 @@ class DeepseekV4AttnBackend(
                 if blocks is not None
                 else None,
             )
+            reuse_ids = None
             for request, lc, base, lo, hi in segments:
                 if not lc:
                     continue
@@ -5653,7 +5686,14 @@ class DeepseekV4AttnBackend(
                                 dtype=torch.int32,
                                 device=q.device,
                             )
-                        select_ids(scores, lens, out=publish[request][pub_rows])
+                        output_ids = publish[request][pub_rows]
+                        select_ids(scores, lens, out=output_ids)
+                        if (
+                            end - start <= reuse_limit
+                            and pub_lo == start
+                            and pub_hi == end
+                        ):
+                            reuse_ids = output_ids
                     else:
                         mask, ids = select_candidate_blocks(
                             scores,
@@ -5685,15 +5725,21 @@ class DeepseekV4AttnBackend(
                         ),
                         -torch.inf,
                     )
-            selected = torch.empty(
-                (end - start, topk), dtype=torch.int32, device=q.device
-            )
-            topk_transform_ragged_v2(
-                logits,
-                compress_lens[rows],
-                out_offsets=ks[rows],
-                out_indices=selected,
-            )
+            if reuse_ids is not None:
+                selected = token_topk.select_tokens(
+                    logits, reuse_ids, compress_lens[rows], ks[rows],
+                    q[rows], weights[rows], kv[1],
+                )
+            else:
+                selected = torch.empty(
+                    (end - start, topk), dtype=torch.int32, device=q.device
+                )
+                topk_transform_ragged_v2(
+                    logits,
+                    compress_lens[rows],
+                    out_offsets=ks[rows],
+                    out_indices=selected,
+                )
             dsv41_ragged_topk_postprocess(
                 logits,
                 selected,
