@@ -5618,6 +5618,26 @@ class DeepseekV4AttnBackend(
                 step, reuse_limit = token_topk.tile_limits(
                     offset, width, rows_per_chunk, step
                 )
+        prepared = None
+        if (
+            _is_hcu
+            and candidate_blocks is None
+            and reuse_limit == 0
+            and len(lc_per_req) == 1
+            and os.environ.get("SGLANG_DV41_MQA_BF16", "0") == "1"
+        ):
+            from sglang.kernels.ops.attention import hcu_mqa_bf16
+
+            length = lc_per_req[0]
+            prepared_step = hcu_mqa_bf16.budgeted_rows(
+                step, width, length, offset
+            )
+            if hcu_mqa_bf16.eligible(prepared_step, length):
+                prepared = hcu_mqa_bf16.prepare_request(
+                    q, kv, weights, ks, ke, width, length, 0, prepared_step
+                )
+                if prepared is not None:
+                    step = hcu_mqa_bf16.balanced_step(prepared, offset, prepared_step)
         for start in range(0, offset, step):
             end = min(start + step, offset)
             rows = slice(start, end)
@@ -5634,18 +5654,24 @@ class DeepseekV4AttnBackend(
                 if candidate_blocks is not None
                 else None
             )
-            logits = _hcu_dense_fp4_mqa_logits(
-                (q[rows].contiguous(), None),
-                kv,
-                weights[rows].contiguous(),
-                ks[rows].contiguous(),
-                ke[rows].contiguous(),
-                width,
-                candidate_blocks=blocks,
-                candidate_query_lens=[hi - lo for _, _, _, lo, hi in segments]
-                if blocks is not None
-                else None,
+            logits = (
+                hcu_mqa_bf16.score_prepared(prepared, start, end)
+                if prepared is not None
+                else None
             )
+            if logits is None:
+                logits = _hcu_dense_fp4_mqa_logits(
+                    (q[rows].contiguous(), None),
+                    kv,
+                    weights[rows].contiguous(),
+                    ks[rows].contiguous(),
+                    ke[rows].contiguous(),
+                    width,
+                    candidate_blocks=blocks,
+                    candidate_query_lens=[hi - lo for _, _, _, lo, hi in segments]
+                    if blocks is not None
+                    else None,
+                )
             reuse_ids = None
             for request, lc, base, lo, hi in segments:
                 if not lc:
@@ -5763,6 +5789,8 @@ class DeepseekV4AttnBackend(
 
     # TODO(candidate): dense-prefill level one / level two inline with masks; move
     # into the candidate indexer as publish_prefill / select_prefill.
+
+
     def _publish_or_consume_candidates(
         self,
         indexer,
