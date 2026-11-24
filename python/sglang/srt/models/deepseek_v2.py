@@ -1682,6 +1682,14 @@ class DeepseekV2MoE(nn.Module):
         input_ids_global: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if _is_hcu:
+            if envs.SGLANG_HCU_DSV41_UNIFIED_PREFILL.get():
+                from sglang.srt.layers.moe.hcu_prefill_tail_graph import (
+                    maybe_forward as tail_forward,
+                )
+
+                output = tail_forward(self, hidden_states, forward_batch)
+                if output is not None:
+                    return output
             from sglang.srt.layers.moe.hcu_prefill_normal_graph import maybe_forward
 
             output = maybe_forward(self, hidden_states, forward_batch)

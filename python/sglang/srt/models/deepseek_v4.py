@@ -4438,6 +4438,7 @@ class DeepseekV4Model(nn.Module):
                     return residual, pre, tail
                 if (
                     _is_hcu
+                    and not envs.SGLANG_HCU_DSV41_UNIFIED_PREFILL.get()
                     and envs.SGLANG_HCU_DSV41_TAIL_MOE_CUDA_GRAPH.get()
                     and envs.SGLANG_HCU_DSV41_TAIL_MOE_LOW_LATENCY.get()
                     and get_moe_a2a_backend().is_deepep()
@@ -5010,7 +5011,7 @@ class DeepseekV4Model(nn.Module):
             from sglang.kernels.ops.layernorm.mhc import hc_combine
 
             hidden_states = hc_combine(
-                pre_hc_head.float(), last_pre, self.hc_mult, hidden_states.dtype
+                pre_hc_head, last_pre, self.hc_mult, hidden_states.dtype
             )
         else:
             hidden_states = self.hc_head(
@@ -5032,7 +5033,23 @@ class DeepseekV4Model(nn.Module):
             full_cp_metadata = forward_batch.attn_cp_metadata
             if hcu_cp_tail:
                 forward_batch.attn_cp_metadata = tail.cp_metadata
-            if _is_hcu and capture_dspark and self.dspark_layers_to_capture:
+            if (
+                (
+                    hcu_cp_tail
+                    or (
+                        _is_hcu
+                        and tail is None
+                        and forward_batch.forward_mode.is_extend_without_speculative()
+                    )
+                )
+                and not capture_dspark
+                and forward_batch.spec_info is None
+                and not forward_batch.capture_hidden_mode.need_capture()
+            ):
+                # The logits processor uses normalized states in this mode.
+                # Mid-chunk prefill may still have the entire chunk in pre-HC.
+                pre_hc_head = None
+            elif _is_hcu and capture_dspark and self.dspark_layers_to_capture:
                 # set_dspark_layers_to_capture also enables logits aux capture,
                 # which replaces pre-HC states in logits_from_body_output.
                 pre_hc_head = None
@@ -5063,9 +5080,10 @@ class DeepseekV4Model(nn.Module):
                 hidden_states = _scatter_global_tail_rows(
                     tail=tail, rows=hidden_states, num_tokens=num_tokens
                 )
-                pre_hc_head = _scatter_global_tail_rows(
-                    tail=tail, rows=pre_hc_head, num_tokens=num_tokens
-                )
+                if pre_hc_head is not None:
+                    pre_hc_head = _scatter_global_tail_rows(
+                        tail=tail, rows=pre_hc_head, num_tokens=num_tokens
+                    )
             else:
                 num_tokens = input_ids.shape[0]
                 hidden_states = _scatter_tail_rows(

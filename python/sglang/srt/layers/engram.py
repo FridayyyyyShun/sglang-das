@@ -1106,6 +1106,13 @@ class EngramEmbedding(nn.Module):
             if hcu
             else envs.SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT.get()
         )
+        if hcu and envs.SGLANG_HCU_DSV41_UNIFIED_PREFILL.get():
+            p = get_parallel()
+            if (
+                p.attn_cp_size == self.tp_size == 8
+                and p.tp_group.ranks == p.attn_cp_group.ranks
+            ):
+                layout = "per_rank"
         if (
             hcu
             and layout == "shared"
@@ -1239,6 +1246,30 @@ class EngramEmbedding(nn.Module):
                 (parallel.attn_cp_size * local_rows, *indices.shape[1:])
             )
             attn_cp_all_gather_into_tensor(all_indices, indices.contiguous())
+            if envs.SGLANG_HCU_DSV41_UNIFIED_PREFILL.get():
+                from sglang.srt.layers.utils.hcu_engram_cp_packed import maybe_lookup
+
+                packed_lookup = maybe_lookup(self, indices, all_indices, parallel)
+                if packed_lookup is not None:
+                    return packed_lookup
+            if (
+                _is_hip
+                and indices.is_cuda
+                and get_bool_env_var("SGLANG_DV41_ENGRAM_CP_REDUCE_SCATTER")
+                and self.host_table is not None
+                and self.dim == 256
+                and indices.shape == (4096, 24)
+                and self.tp_size == parallel.attn_cp_size == 8
+                and parallel.tp_group.ranks == parallel.attn_cp_group.ranks
+                and parallel.tp_group.rank_in_group == parallel.attn_cp_rank
+            ):
+                # Each row has one owner, so integer SUM preserves its BF16 bits.
+                values = self._owned_rows(all_indices)
+                local = self._empty(indices)
+                parallel.tp_group.reduce_scatter_tensor(
+                    local.view(torch.int32), values.view(torch.int32)
+                )
+                return local
             start = parallel.attn_cp_rank * local_rows
             return self._lookup(all_indices)[start : start + local_rows]
         if self.tp_size > 1 and get_parallel().attn_dp_size > 1:

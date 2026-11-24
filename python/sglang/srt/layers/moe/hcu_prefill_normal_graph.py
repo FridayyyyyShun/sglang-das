@@ -17,22 +17,30 @@ import torch
 import triton
 import triton.language as tl
 
-MODE = os.environ.get("SGLANG_DV41_NORMAL_MOE_GRAPH", "off")
+from sglang.srt.environ import envs
+
+UNIFIED_PREFILL = envs.SGLANG_HCU_DSV41_UNIFIED_PREFILL.get()
+MODE = "graph" if UNIFIED_PREFILL else os.environ.get("SGLANG_DV41_NORMAL_MOE_GRAPH", "off")
 if MODE not in ("off", "eager", "graph"):
     raise ValueError("SGLANG_DV41_NORMAL_MOE_GRAPH must be off, eager or graph")
 AUDIT = os.environ.get("SGLANG_DV41_NORMAL_MOE_AUDIT_DIR")
 VERIFY_CALLS = int(os.environ.get("SGLANG_DV41_NORMAL_MOE_VERIFY_CALLS", "0"))
-MAX_M = int(os.environ.get("SGLANG_DV41_NORMAL_MOE_MAX_M", "4096"))
+MAX_M = 4096 if UNIFIED_PREFILL else int(
+    os.environ.get("SGLANG_DV41_NORMAL_MOE_MAX_M", "4096")
+)
+FIRST_LAYERS = os.environ.get("SGLANG_DV41_NORMAL_MOE_FIRST_LAYERS", "0") == "1"
 if MAX_M not in (64, 992, 2048, 4096):
     raise ValueError("Normal MoE max M must be a validated shape")
 SIZES = tuple(m for m in (64, 992, 2048, 4096) if m <= MAX_M)
 BUCKETED = os.environ.get("SGLANG_DV41_NORMAL_MOE_BUCKETED", "0") == "1"
 MULTI_REQUEST = os.environ.get("SGLANG_DV41_NORMAL_MOE_MULTI_REQUEST", "0") == "1"
-COMPACT_ACTIVATION = (
+COMPACT_ACTIVATION = UNIFIED_PREFILL or (
     os.environ.get("SGLANG_DV41_NORMAL_MOE_COMPACT_ACTIVATION", "0") == "1"
 )
 TAIL_MULTI = os.environ.get("SGLANG_DV41_NORMAL_MOE_TAIL_MULTI", "0") == "1"
-EXTENDED_BATCHES = os.environ.get("SGLANG_DV41_NORMAL_MOE_EXTENDED_BATCHES", "0") == "1"
+EXTENDED_BATCHES = UNIFIED_PREFILL or (
+    os.environ.get("SGLANG_DV41_NORMAL_MOE_EXTENDED_BATCHES", "0") == "1"
+)
 # Exact CP8 tail shapes cover B5..B32, including non-power-of-two batches.
 # Larger shapes serve short cached queries in the ordinary MoE layers.
 # Capture coverage changes; GEMMs, routing and combine arithmetic do not.
@@ -49,16 +57,23 @@ EXTENDED_SIZES = tuple(range(80, 513, 16)) + (
 )
 # A comparison may reserve the same arena while enabling different subsets
 # of validated routes. Without an override, preserve the original capacity.
-RESERVE_MAX_M = int(os.environ.get("SGLANG_DV41_NORMAL_MOE_RESERVE_MAX_M", str(MAX_M)))
+RESERVE_MAX_M = 4096 if UNIFIED_PREFILL else int(
+    os.environ.get("SGLANG_DV41_NORMAL_MOE_RESERVE_MAX_M", str(MAX_M))
+)
 if RESERVE_MAX_M not in (64, 992, 2048, 4096) or RESERVE_MAX_M < MAX_M:
     raise ValueError("Normal MoE reserved max M must be validated and cover all routes")
 RESERVE_SIZES = tuple(m for m in (64, 992, 2048, 4096) if m <= RESERVE_MAX_M)
 # HIPC mode 1006 selects one expert per 128-row tile. A 64-row expert
 # boundary can leave the next expert's live rows unwritten.
-H, I, E, WORLD, TOPK, ALIGN = 5120, 2304, 48, 8, 6, 128
+H, I, E, WORLD, TOPK = 5120, 2304, 48, 8, 6
+ALIGN = 64 if UNIFIED_PREFILL else 128
 _workspaces = {}
-REUSE_MASKED = os.environ.get("SGLANG_DV41_NORMAL_MOE_FALLBACK_REUSE", "0") == "1"
-REUSE_CP = os.environ.get("SGLANG_DV41_CP_GATHER_REUSE_MOE_ARENA", "0") == "1"
+REUSE_FALLBACK = os.environ.get(
+    "SGLANG_DV41_NORMAL_MOE_FALLBACK_REUSE", "1" if UNIFIED_PREFILL else "0"
+) == "1"
+REUSE_CP = os.environ.get(
+    "SGLANG_DV41_CP_GATHER_REUSE_MOE_ARENA", "1" if UNIFIED_PREFILL else "0"
+) == "1"
 
 
 @contextmanager
@@ -68,7 +83,7 @@ def _arena_use(arena):
     arena.active = True
     complete = False
     try:
-        ordered = REUSE_MASKED or REUSE_CP
+        ordered = REUSE_FALLBACK or REUSE_CP
         stream = torch.cuda.current_stream(arena.down.device) if ordered else None
         event = getattr(arena, "_borrow_event", None)
         if ordered and event is not None and arena._borrow_stream != stream.cuda_stream:
@@ -86,7 +101,7 @@ def _arena_use(arena):
             arena.active = False
 
 
-def _borrow_candidate(x, rows):
+def _borrow_candidate(x, rows, dtype=torch.bfloat16):
     arena = _workspaces.get(x.device.index)
     if (
         arena is None
@@ -94,7 +109,7 @@ def _borrow_candidate(x, rows):
         or torch.cuda.is_current_stream_capturing()
         or x.ndim != 2
         or x.shape[1] != H
-        or x.dtype != torch.bfloat16
+        or x.dtype != dtype
         or not x.is_contiguous()
         or not 0 < rows <= arena.down.shape[0]
         or x.untyped_storage().data_ptr() == arena.down.untyped_storage().data_ptr()
@@ -105,7 +120,7 @@ def _borrow_candidate(x, rows):
 
 @contextmanager
 def reusable_masked_workspace(layer, x, padded_m):
-    if not REUSE_MASKED:
+    if not REUSE_FALLBACK:
         yield None
         return
     if (
@@ -145,6 +160,27 @@ def reusable_cp_gather_workspace(x, cp_size):
                    borrowed_bytes=rows * H * 2,
                    lifetime="until_compressor_projection_completes")
         yield arena.down[:rows]
+
+
+@contextmanager
+def reusable_contiguous_workspace(x, rows, gate_width):
+    if not REUSE_FALLBACK or gate_width != 2 * I:
+        yield None
+        return
+    arena = _borrow_candidate(x, rows, dtype=torch.int8)
+    if arena is None or (
+        x.untyped_storage().data_ptr() == arena.a.untyped_storage().data_ptr()
+    ):
+        yield None
+        return
+    with _arena_use(arena):
+        down = arena.down[:rows]
+        gate = down.view(-1)[: rows * gate_width].view(rows, gate_width)
+        if not getattr(arena, "contiguous_borrow_audited", False):
+            arena.contiguous_borrow_audited = True
+            _audit(-1, x.shape[0], "contiguous_workspace", rows=rows,
+                   borrowed_bytes=rows * (3 * H + 4), return_storage_independent=True)
+        yield arena.a[:rows], arena.scale[:rows], gate, down
 
 
 def note_fixed_work(buffer):
@@ -269,6 +305,25 @@ def reserve_for_model(model):
                     "pass --deepep-config with 24 SMs and NVL receive capacity 512"
                 )
         if device.index not in _workspaces:
+            if envs.SGLANG_DSV4_CP_OUTPUT_INPLACE.get():
+                from sglang.srt.layers.utils.hcu_cp_output_chunked import preload
+
+                preload(device)
+            if UNIFIED_PREFILL:
+                import inspect
+                import logging
+
+                from deepgemm import m_grouped_w4a8_gemm_nt_contiguous_hipc
+
+                if "config" not in inspect.signature(
+                    m_grouped_w4a8_gemm_nt_contiguous_hipc
+                ).parameters:
+                    raise RuntimeError(
+                        "Unified Prefill requires DeepGEMM contiguous HIPC config support"
+                    )
+                logging.getLogger(__name__).info(
+                    "Unified Prefill normal MoE Graph: max M=4096, expert alignment=64, mode=1002"
+                )
             arena = _workspaces[device.index] = _Workspace(device)
             arena.mi.fill_(-1)
             reserve_shapes = sorted(
@@ -443,11 +498,13 @@ class _Shape:
         from deepgemm import m_grouped_w4a8_gemm_nt_contiguous_hipc as gemm
         from lightop import fuse_silu_mul_clamp_quant_ep
 
+        gemm_kwargs = {"config": {"MODE": 1002}} if UNIFIED_PREFILL else {}
         gemm(
             (self.a, self.scale),
             (layer.w13_weight, layer.w13_weight_scale),
             self.gate,
             self.mi,
+            **gemm_kwargs,
         )
         bands = self.cap // 64
         if COMPACT_ACTIVATION and self.m >= 992:
@@ -478,6 +535,7 @@ class _Shape:
             (layer.w2_weight, layer.w2_weight_scale),
             self.down,
             self.mi,
+            **gemm_kwargs,
         )
         return self.down
 
@@ -589,7 +647,18 @@ def maybe_forward(module, hidden, forward_batch):
     # Preserve the single-request LL tail. Multi-request tails keep normal
     # dispatch/combine arithmetic; only their capture coverage changes.
     layer_id = module.layer_id
-    if not 3 <= layer_id < 21:
+    if 0 <= layer_id < 3:
+        # The normal router and collective contract are identical here for the
+        # full CP8 chunk. Hash-routed variants still fail the eligibility checks.
+        if (
+            not FIRST_LAYERS
+            or forward_batch is None
+            or forward_batch.batch_size != 1
+            or tuple(forward_batch.extend_seq_lens_cpu or ()) != (WORLD * 4096,)
+            or hidden.shape != (4096, H)
+        ):
+            return None
+    elif not 3 <= layer_id < 21:
         if (
             not TAIL_MULTI
             or not 21 <= layer_id < 40

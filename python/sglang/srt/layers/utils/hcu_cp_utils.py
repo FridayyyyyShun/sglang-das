@@ -339,20 +339,43 @@ def _cp_interleave_cycle_within(rows, cp_size, limit):
     return False
 
 
-def _use_inplace_cp_output(tensor, rows=None, cp_size=None):
+def _can_reorder_cp_output_inplace(tensor):
     from sglang.srt.environ import envs
     from sglang.srt.utils import is_hcu
 
-    if not (
+    return (
         envs.SGLANG_DSV4_CP_OUTPUT_INPLACE.get()
         and is_hcu()
         and not (tensor.is_cuda and torch.cuda.is_current_stream_capturing())
-    ):
+    )
+
+
+def _use_inplace_cp_output(tensor, rows=None, cp_size=None):
+    from sglang.srt.environ import envs
+
+    if not _can_reorder_cp_output_inplace(tensor):
         return False
     limit = envs.SGLANG_DSV4_CP_OUTPUT_INPLACE_MAX_CYCLE.get()
     if limit > 0 and rows is not None and cp_size:
         return _cp_interleave_cycle_within(int(rows), int(cp_size), int(limit))
     return True
+
+
+def _use_segmented_cp_output(tensor, rows, cp_size):
+    if (
+        cp_size != 8
+        or not 8192 <= rows <= 32768
+        or rows % cp_size
+        or tensor.shape[1:] not in ((5120,), (3, 5120))
+        or tensor.dtype != torch.bfloat16
+        or not tensor.is_cuda
+        or not _can_reorder_cp_output_inplace(tensor)
+    ):
+        return False
+
+    from .hcu_cp_output_chunked import supported_device
+
+    return supported_device(tensor.device)
 
 
 def _interleave_cp_output(output_tensor, cp_size):
@@ -367,6 +390,13 @@ def _interleave_cp_output(output_tensor, cp_size):
         from lightop.attention.cp_output import interleave_cp_output_
 
         return interleave_cp_output_(output_tensor, cp_size)
+    if output_tensor.is_contiguous() and _use_segmented_cp_output(
+        output_tensor, output_tensor.shape[0], cp_size
+    ):
+        from .hcu_cp_output_chunked import launch
+
+        launch(output_tensor.flatten(1))
+        return output_tensor
     out_shape = output_tensor.shape
     return (
         output_tensor.view(cp_size, -1, *out_shape[1:])
@@ -423,6 +453,9 @@ def cp_all_gather_rerange_output(
             and input_tensor.ndim >= 2
             and gather_index is None
             and not _use_inplace_cp_output(
+                input_tensor, input_tensor.shape[0] * cp_size, cp_size
+            )
+            and not _use_segmented_cp_output(
                 input_tensor, input_tensor.shape[0] * cp_size, cp_size
             )
         ):

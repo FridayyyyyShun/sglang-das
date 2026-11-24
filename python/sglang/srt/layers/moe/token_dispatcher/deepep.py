@@ -1626,12 +1626,19 @@ class DeepEPDispatcher(BaseDispatcher):
             _is_hcu
             and is_extend_in_batch
             and self.deepep_mode.is_auto()
-            and envs.SGLANG_HCU_DSV41_TAIL_MOE_LOW_LATENCY.get()
+            and (
+                envs.SGLANG_HCU_DSV41_TAIL_MOE_LOW_LATENCY.get()
+                or envs.SGLANG_HCU_DSV41_UNIFIED_PREFILL.get()
+            )
         ):
             tail_max_tokens = get_forward().deepep_tail_max_tokens
             ll = self._low_latency_dispatcher
             if (
                 tail_max_tokens is not None
+                and (
+                    tail_max_tokens == 16
+                    or envs.SGLANG_HCU_DSV41_TAIL_MOE_LOW_LATENCY.get()
+                )
                 and tail_max_tokens <= ll.num_max_dispatch_tokens_per_rank
                 and ll.quant_config.get("hcu_w4a8_int8_dispatch", False)
             ):

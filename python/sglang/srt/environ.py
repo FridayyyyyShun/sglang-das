@@ -1204,6 +1204,8 @@ class Envs:
     SGLANG_ENABLE_EPLB_BALANCEDNESS_METRIC = EnvBool(False)
     SGLANG_DSV4_SPLIT_PREFILL_DECODE_MLA = EnvBool(False)
     # HCU W4A8 normal/auto: use low-latency MoE for CP bounded tails that fit.
+    SGLANG_HCU_DSV41_UNIFIED_PREFILL = EnvBool(False)
+    SGLANG_HCU_DSV41_UNIFIED_PREFILL_MHC = EnvBool(True)
     SGLANG_HCU_DSV41_TAIL_MOE_LOW_LATENCY = EnvBool(False)
     SGLANG_HCU_DSV41_TAIL_MOE_CUDA_GRAPH = EnvBool(False)
     # Capture CP8 pre-tail and bounded SWA tail MegaMoE layers with live eager

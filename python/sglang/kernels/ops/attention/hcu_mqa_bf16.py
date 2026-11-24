@@ -14,6 +14,8 @@ import triton.language as tl
 
 ENABLED = os.environ.get("SGLANG_DV41_MQA_BF16", "0") == "1"
 BALANCE_CHUNKS = os.environ.get("SGLANG_DV41_MQA_BALANCE_CHUNKS", "0") == "1"
+
+
 def eligible(rows, length):
     # Include only long histories where preparing K amortizes its cost.
     return 256 <= rows <= 4096 and 32768 <= length <= 131072
@@ -21,7 +23,7 @@ def eligible(rows, length):
 
 def budgeted_rows(rows, width, length, query_rows):
     """Charge the prepared K and metadata against the existing logits budget."""
-    scratch = length * 128 * 2 + query_rows * 2 * 4 + 8 * 4
+    scratch = length * 128 * 2 + query_rows * 3 * 4 + 8 * 4
     remaining = rows * width * 4 - scratch
     cap = min(rows, max(0, remaining // (width * 4)))
     return cap // 32 * 32 if cap >= 32 else cap
@@ -61,37 +63,51 @@ def _scale_exponent_bounds(S, BOUNDS, N, BLOCK: tl.constexpr):
     tl.atomic_max(BOUNDS + 6, tl.max(high - low, 0), sem="relaxed")
 
 
-def _exact_dot_range(bounds):
-    q_inverse_min, q_max, q_span, invalid_q, k_inverse_min, k_max, k_span, _ = bounds
-    k_min = 255 - k_inverse_min
-    if invalid_q or not 2 <= k_min <= k_max <= 250:
-        return False
-    if not q_max:
-        return True  # Every Q element is zero.
-    q_min = 255 - q_inverse_min
+@triton.jit(do_not_specialize=["M"])
+def _prepare_windows(BOUNDS, KS, KE, ZERO, BF16_END, FP4_END, M, BLOCK: tl.constexpr):
+    q_min = 255 - tl.load(BOUNDS)
+    q_max = tl.load(BOUNDS + 1)
+    q_span = tl.load(BOUNDS + 2)
+    invalid_q = tl.load(BOUNDS + 3)
+    k_min = 255 - tl.load(BOUNDS + 4)
+    k_max = tl.load(BOUNDS + 5)
+    k_span = tl.load(BOUNDS + 6)
     # A 128-term dot is bounded by 2**7 times the largest product. A Q
     # exponent gives a factor <2 above its bin, and E2M1 K spans [.5, 8).
     # Keep products normal in FP32 and the entire integer sum within 24 bits.
-    return (
-        q_span + k_span + 12 <= 24
-        and q_min + k_min - 255 >= -126
-        and q_max + k_max - 243 <= 128
+    exact = (
+        (q_span + k_span + 12 <= 24)
+        & (q_min + k_min - 255 >= -126)
+        & (q_max + k_max - 243 <= 128)
     )
+    use_bf16 = (
+        (invalid_q == 0) & (k_min >= 2) & (k_min <= k_max) & (k_max <= 250)
+        & ((q_max == 0) | exact)
+    )
+    if tl.program_id(0) == 0:
+        tl.store(BOUNDS + 7, use_bf16.to(tl.int32))
+    rows = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    start = tl.load(KS + rows, rows < M, 0)
+    end = tl.load(KE + rows, rows < M, 0)
+    tl.store(ZERO + rows, 0, rows < M)
+    tl.store(BF16_END + rows, tl.where(use_bf16, end - start, 0), rows < M)
+    tl.store(FP4_END + rows, tl.where(use_bf16, 0, end), rows < M)
 
 
-def _has_exact_dots(q, scales):
+def _exponent_bounds(q, scales):
     bounds = torch.zeros(8, dtype=torch.int32, device=q.device)
     num_heads = q.shape[0] * q.shape[1]
     _query_exponent_bounds[(triton.cdiv(num_heads, 16),)](q, bounds, num_heads, 16)
     _scale_exponent_bounds[(triton.cdiv(scales.numel(), 256),)](
         scales, bounds, scales.numel(), 256
     )
-    # Read bounds once per prepared request, before allocating the BF16 K.
-    return _exact_dot_range(bounds.tolist())
+    return bounds
 
 
-@triton.jit(do_not_specialize=["N", "M"])
-def _dequant_and_metadata(P, S, O, KS, KE, Z, END, N, M, BLOCK: tl.constexpr):
+@triton.jit(do_not_specialize=["N"])
+def _dequant_prepared_k(P, S, O, BOUNDS, N, BLOCK: tl.constexpr):
+    if tl.load(BOUNDS + 7) == 0:
+        return
     x = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     row, col = x // 128, x % 128
     raw = tl.load(P + row * 64 + col // 2, row < N, 0).to(tl.uint8)
@@ -116,11 +132,16 @@ def _dequant_and_metadata(P, S, O, KS, KE, Z, END, N, M, BLOCK: tl.constexpr):
     bits = tl.where(e == 0, 0x00400000, e << 23)
     bits = tl.where(e == 255, 0x7FC00000, bits)
     tl.store(O + x, val * bits.to(tl.uint32).to(tl.float32, bitcast=True), row < N)
-    if tl.program_id(0) * BLOCK < M:
-        start = tl.load(KS + x, x < M, 0)
-        end = tl.load(KE + x, x < M, 0)
-        tl.store(Z + x, 0, x < M)
-        tl.store(END + x, end - start, x < M)
+
+
+@triton.jit(do_not_specialize=["N", "WIDTH"])
+def _mask_bf16_tail(OUT, END, BOUNDS, N, WIDTH, BLOCK: tl.constexpr):
+    if tl.load(BOUNDS + 7) != 0:
+        row = tl.program_id(0)
+        end = tl.maximum(tl.load(END + row), 0)
+        for start in range(end, N, BLOCK):
+            cols = start + tl.arange(0, BLOCK)
+            tl.store(OUT + row * WIDTH + cols, -float("inf"), cols < N)
 
 
 @dataclass
@@ -130,6 +151,10 @@ class PreparedRequest:
     weights: torch.Tensor
     starts: torch.Tensor
     ends: torch.Tensor
+    kv: tuple[torch.Tensor, torch.Tensor]
+    fp4_starts: torch.Tensor
+    fp4_ends: torch.Tensor
+    bounds: torch.Tensor
     width: int
     length: int
 
@@ -170,26 +195,20 @@ def prepare_request(q, kv, weights, ks, ke, width, length, key_offset, chunk_row
         or width % 4
     ):
         return None
-    if not _has_exact_dots(q, scales[key_offset : key_offset + length]):
-        return None
-
+    keys = slice(key_offset, key_offset + length)
+    bounds = _exponent_bounds(q, scales[keys])
     k = torch.empty((length, 128), device=q.device, dtype=torch.bfloat16)
     zeros = torch.empty_like(ks)
     ends = torch.empty_like(ke)
-    _dequant_and_metadata[(triton.cdiv(max(length * 128, q.shape[0]), 1024),)](
-        values[key_offset : key_offset + length],
-        scales[key_offset : key_offset + length],
-        k,
-        ks,
-        ke,
-        zeros,
-        ends,
-        length,
-        q.shape[0],
-        1024,
+    fp4_ends = torch.empty_like(ke)
+    _prepare_windows[(triton.cdiv(q.shape[0], 256),)](
+        bounds, ks, ke, zeros, ends, fp4_ends, q.shape[0], 256
+    )
+    _dequant_prepared_k[(triton.cdiv(length * 128, 1024),)](
+        values[keys], scales[keys], k, bounds, length, 1024
     )
     return PreparedRequest(
-        q, k, weights, zeros, ends, width, length
+        q, k, weights, zeros, ends, kv, ks, fp4_ends, bounds, width, length
     )
 
 
@@ -212,21 +231,30 @@ def balanced_step(state, count, step):
 def score_prepared(state, start, end):
     if state is None or not eligible(end - start, state.length):
         return None
-    from lightop.attention import mqa_logits
+    from lightop.attention import fp8_fp4_mqa_logits, mqa_logits
 
     rows = slice(start, end)
-    logits = torch.empty(
-        (end - start, state.width), device=state.q.device, dtype=torch.float32
+    q = state.q[rows]
+    weights = state.weights[rows]
+    # The dense FP4 op initializes the shared output to -inf. Device-only
+    # windows leave exactly one scorer active. BF16 with clean_logit=False
+    # leaves entire empty tiles untouched, including the FP4 fallback.
+    logits = fp8_fp4_mqa_logits(
+        (q, None), state.kv, weights, state.fp4_starts[rows],
+        state.fp4_ends[rows], False, state.width,
     )
+    ends = state.ends[rows]
     mqa_logits(
-        state.q[rows],
+        q,
         state.k,
-        state.weights[rows],
+        weights,
         state.starts[rows],
-        state.ends[rows],
-        clean_logit=True,
+        ends,
+        clean_logit=False,
         D_out=logits,
     )
-    if state.length < state.width:
-        logits[:, state.length :].fill_(-torch.inf)
+    # A partially covered BF16 tile can write past an individual row's end.
+    _mask_bf16_tail[(end - start,)](
+        logits, ends, state.bounds, state.length, state.width, 1024
+    )
     return logits
