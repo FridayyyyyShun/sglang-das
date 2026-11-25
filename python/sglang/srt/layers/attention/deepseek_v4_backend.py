@@ -5585,9 +5585,12 @@ class DeepseekV4AttnBackend(
         if candidate_blocks is not None:
             step = min(step, 65535)
         elif step >= 32:
-            # The dense LightOp kernel scores 32 Q rows per tile. Round down
-            # within the logits budget; keep small budgets and the real tail.
-            step = step // 32 * 32
+            from sglang.srt.layers.attention.mqa_logits_utils import (
+                dsv41_dense_mqa_chunk_rows,
+            )
+
+            # Keep the score-call count while reducing the largest scratch.
+            step = dsv41_dense_mqa_chunk_rows(offset, step)
         from sglang.kernels.ops.attention import hcu_candidate_token_topk as token_topk
 
         reuse_limit = 0

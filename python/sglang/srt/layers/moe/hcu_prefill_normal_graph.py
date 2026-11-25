@@ -43,6 +43,7 @@ EXTENDED_BATCHES = UNIFIED_PREFILL or (
 )
 # Exact CP8 tail shapes cover B5..B32, including non-power-of-two batches.
 # Larger shapes serve short cached queries in the ordinary MoE layers.
+# 2176/2688 cover 17/21 packed 1K requests without exceeding 12.5% padding.
 # Capture coverage changes; GEMMs, routing and combine arithmetic do not.
 EXTENDED_SIZES = tuple(range(80, 513, 16)) + (
     640,
@@ -51,7 +52,9 @@ EXTENDED_SIZES = tuple(range(80, 513, 16)) + (
     1280,
     1536,
     1792,
+    2176,
     2560,
+    2688,
     3072,
     3584,
 )
@@ -648,15 +651,10 @@ def maybe_forward(module, hidden, forward_batch):
     # dispatch/combine arithmetic; only their capture coverage changes.
     layer_id = module.layer_id
     if 0 <= layer_id < 3:
-        # The normal router and collective contract are identical here for the
-        # full CP8 chunk. Hash-routed variants still fail the eligibility checks.
-        if (
-            not FIRST_LAYERS
-            or forward_batch is None
-            or forward_batch.batch_size != 1
-            or tuple(forward_batch.extend_seq_lens_cpu or ()) != (WORLD * 4096,)
-            or hidden.shape != (4096, H)
-        ):
+        # Use the same shape, padding and multi-request guards as layers 3..20.
+        # Short final chunks and packed requests retain the same router and
+        # collective contract; hash-routed variants remain excluded below.
+        if not FIRST_LAYERS:
             return None
     elif not 3 <= layer_id < 21:
         if (
