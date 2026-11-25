@@ -31,7 +31,7 @@ class TestBorrowedWorkspace(CustomTestCase):
         self.event = Mock()
         self.stack = ExitStack()
         self.addCleanup(self.stack.close)
-        for name, value in (("REUSE_CP", True), ("REUSE_MASKED", True), ("AUDIT", None)):
+        for name, value in (("REUSE_CP", True), ("REUSE_FALLBACK", True), ("AUDIT", None)):
             self.stack.enter_context(patch.object(normal, name, value))
         self.stack.enter_context(patch.dict(normal._workspaces, {None: self.arena}, clear=True))
         self.capturing = self.stack.enter_context(
@@ -105,7 +105,7 @@ class TestBorrowedWorkspace(CustomTestCase):
             self.assertIsNone(workspace)
 
     def test_disabled_borrow_does_not_inspect_inputs(self):
-        with patch.object(normal, "REUSE_CP", False), patch.object(normal, "REUSE_MASKED", False):
+        with patch.object(normal, "REUSE_CP", False), patch.object(normal, "REUSE_FALLBACK", False):
             with normal.reusable_cp_gather_workspace(None, 8) as workspace:
                 self.assertIsNone(workspace)
             with normal.reusable_masked_workspace(None, None, None) as workspace:

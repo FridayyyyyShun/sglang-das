@@ -77,7 +77,7 @@ class TestBorrowedMaskedWorkspaceHcu(CustomTestCase):
 
     def run_case(self, dispatch, arena, enabled):
         with patch.dict(normal._workspaces, {torch.cuda.current_device(): arena}, clear=True), patch.object(
-            normal, "REUSE_MASKED", enabled
+            normal, "REUSE_FALLBACK", enabled
         ), patch.object(normal, "REUSE_CP", False), patch.object(normal, "AUDIT", None):
             return self.scheme._apply_deepep_normal_deep_gemm(self.layer, dispatch).hidden_states
 
@@ -105,7 +105,7 @@ class TestBorrowedMaskedWorkspaceHcu(CustomTestCase):
         arena = SimpleNamespace(active=False, down=torch.empty_like(gathered))
         with patch.dict(normal._workspaces, {torch.cuda.current_device(): arena}, clear=True), patch.object(
             normal, "REUSE_CP", True
-        ), patch.object(normal, "REUSE_MASKED", False), patch.object(normal, "AUDIT", None):
+        ), patch.object(normal, "REUSE_FALLBACK", False), patch.object(normal, "AUDIT", None):
             with normal.reusable_cp_gather_workspace(x, 8) as workspace:
                 self.assertEqual(workspace.data_ptr(), arena.down.data_ptr())
                 workspace.copy_(gathered)
@@ -132,7 +132,7 @@ class TestBorrowedMaskedWorkspaceHcu(CustomTestCase):
             cp, "use_symmetric_memory", side_effect=lambda *a, **kw: nullcontext()
         ), patch.object(cp, "is_allocation_symmetric", return_value=False), patch.object(
             normal, "REUSE_CP", True
-        ), patch.object(normal, "REUSE_MASKED", False), patch.object(normal, "AUDIT", None):
+        ), patch.object(normal, "REUSE_FALLBACK", False), patch.object(normal, "AUDIT", None):
             for rows in (16, 2048, 4046):
                 with self.subTest(rows=rows), torch.cuda.stream(stream):
                     x = torch.randn((rows, 5120), device="cuda", dtype=torch.bfloat16)
