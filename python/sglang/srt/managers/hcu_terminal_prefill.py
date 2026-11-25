@@ -38,10 +38,11 @@ def keep_complete_terminal_batch(adder, candidate):
         for req in adder.can_run_list
     ):
         return False
+    # Selection can defer new work while the previous middle result is pending.
+    # Result draining below still requires every middle result to be consumed.
     return all(
         req.sampling_params.max_new_tokens == 1
         and not req.output_ids
-        and req.inflight_middle_chunks <= 0
         and not req.is_retracted
         and not req.finished()
         and getattr(req, "beam_group", None) is None

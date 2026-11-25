@@ -68,6 +68,18 @@ class TestHcuTerminalPrefill(CustomTestCase):
                 setattr(scheduler.last_batch.reqs[0], field, value)
                 self.assertFalse(terminal.should_drain(scheduler))
 
+    def test_complete_chunk_defers_partial_request_with_pending_middle_result(self):
+        # The previous middle chunk is still pending under overlap scheduling.
+        # Deferring new work is safe; draining this result must still wait.
+        final = request(inflight_middle_chunks=1)
+        adder = NS(can_run_list=[final], new_chunked_req=None, dllm_config=None)
+        self.assertTrue(terminal.keep_complete_terminal_batch(adder, request()))
+        scheduler = self.scheduler()
+        scheduler.last_batch.reqs = [final]
+        self.assertFalse(terminal.should_drain(scheduler))
+        final.inflight_middle_chunks = 0
+        self.assertTrue(terminal.should_drain(scheduler))
+
     def test_defer_partial_extra_request_only_after_complete_batch(self):
         adder = NS(can_run_list=[request()], new_chunked_req=None, dllm_config=None)
         self.assertTrue(terminal.keep_complete_terminal_batch(adder, request()))
