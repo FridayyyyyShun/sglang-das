@@ -84,6 +84,15 @@ class TestHcuTerminalPrefill(CustomTestCase):
         final.inflight_middle_chunks = 0
         self.assertTrue(terminal.should_drain(scheduler))
 
+    def test_disabled_guard_does_not_require_runtime_context(self):
+        for flag in ("ENABLED", "WHOLE_BATCH"):
+            with self.subTest(flag=flag), patch.object(terminal, flag, False), patch(
+                "sglang.srt.runtime_context.get_disagg",
+                side_effect=ValueError("config namespace 'disagg' not published"),
+            ) as get_disagg:
+                self.assertFalse(terminal.keep_complete_terminal_batch(NS(), NS()))
+                get_disagg.assert_not_called()
+
     def test_pd_prefill_keeps_mixed_chunk_admission(self):
         final = request(inflight_middle_chunks=1)
         candidate = request()

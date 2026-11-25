@@ -31,9 +31,9 @@ def keep_complete_terminal_batch(adder, candidate):
     # calls should_drain(). Keep its ordinary mixed chunk admission so a short
     # final chunk can share the compute budget with the next request.
     if (
-        get_disagg().disaggregation_mode == "prefill"
-        or not ENABLED
+        not ENABLED
         or not WHOLE_BATCH
+        or get_disagg().disaggregation_mode == "prefill"
         or not adder.can_run_list
         or adder.new_chunked_req is not None
         or adder.dllm_config is not None
