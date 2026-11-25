@@ -18,8 +18,13 @@ class TestNormalGraphExpertLayoutHcu(CustomTestCase):
         stream = torch.cuda.Stream()
         with torch.cuda.stream(stream):
             torch.manual_seed(20261120)
-            for k, n in ((5120, 4608), (2304, 5120)):
-                with self.subTest(k=k, n=n):
+            for k, n, alignment, kwargs in (
+                (5120, 4608, 128, {}),
+                (2304, 5120, 128, {}),
+                (5120, 4608, 64, {"config": {"MODE": 1002}}),
+                (2304, 5120, 64, {"config": {"MODE": 1002}}),
+            ):
+                with self.subTest(k=k, n=n, alignment=alignment):
                     weight = torch.randint(-128, 128, (48, n // 32, k * 16),
                                            dtype=torch.int8, device="cuda")
                     scale = torch.full((48, n, 1), 0.0001, device="cuda")
@@ -27,19 +32,19 @@ class TestNormalGraphExpertLayoutHcu(CustomTestCase):
                     x_scale = torch.full((512, 1), 0.01, device="cuda")
                     mi = torch.full((512,), -1, dtype=torch.int32, device="cuda")
                     mi[:64] = 0
-                    mi[normal.ALIGN:normal.ALIGN + 130] = 1
+                    mi[alignment:alignment + 130] = 1
                     live = mi >= 0
                     a = torch.full((512, n), 777, dtype=torch.bfloat16, device="cuda")
                     b = torch.full_like(a, -777)
-                    gemm((x, x_scale), (weight, scale), a, mi)
-                    gemm((x, x_scale), (weight, scale), b, mi)
+                    gemm((x, x_scale), (weight, scale), a, mi, **kwargs)
+                    gemm((x, x_scale), (weight, scale), b, mi, **kwargs)
                     torch.testing.assert_close(a[live], b[live], rtol=0, atol=0)
                     graph = torch.cuda.CUDAGraph()
                     with torch.cuda.graph(graph, stream=stream):
-                        gemm((x, x_scale), (weight, scale), b, mi)
+                        gemm((x, x_scale), (weight, scale), b, mi, **kwargs)
                     for _ in range(2):
                         x.random_(-7, 8)
-                        gemm((x, x_scale), (weight, scale), a, mi)
+                        gemm((x, x_scale), (weight, scale), a, mi, **kwargs)
                         graph.replay()
                         torch.testing.assert_close(a[live], b[live], rtol=0, atol=0)
                     del graph, weight, scale, x, x_scale, a, b

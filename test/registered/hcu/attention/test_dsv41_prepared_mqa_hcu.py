@@ -64,11 +64,25 @@ class TestPreparedMqaHcu(CustomTestCase):
             self.assertTrue(torch.equal(a.view(torch.int32), b.view(torch.int32)))
             self.assertTrue(torch.equal(a.topk(512).indices, b.topk(512).indices))
             del a, b
-        q[0, 0, 0] = 1.125
-        self.assertIsNone(prepared.prepare_request(q, kv, weights, ks, ke, width, length, offset, 384))
-        q[0, 0, 0] = 0
-        scale[offset] = -1
-        self.assertIsNone(prepared.prepare_request(q, kv, weights, ks, ke, width, length, offset, 384))
+        for invalid_query in (True, False):
+            if invalid_query:
+                q[0, 0, 0] = 1.125
+            else:
+                q[0, 0, 0] = 0
+                scale[offset] = -1
+            state = prepared.prepare_request(
+                q, kv, weights, ks, ke, width, length, offset, 384
+            )
+            self.assertIsNotNone(state)
+            # Eligibility is decided on device; invalid values keep FP4 live.
+            self.assertEqual(state.bounds[7].item(), 0)
+            self.assertTrue(torch.equal(state.ends, torch.zeros_like(ke)))
+            self.assertTrue(torch.equal(state.fp4_ends, ke))
+            expected = reference(
+                (q[:384], None), kv, weights[:384], ks[:384], ke[:384], False, width
+            )
+            actual = prepared.score_prepared(state, 0, 384)
+            self.assertTrue(torch.equal(actual.view(torch.int32), expected.view(torch.int32)))
 
 
 if __name__ == "__main__":
