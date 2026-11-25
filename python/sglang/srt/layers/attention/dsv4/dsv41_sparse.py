@@ -31,7 +31,11 @@ _use_indexer_prep = (
     _is_hcu and os.environ.get("SGLANG_HCU_OPT_INDEXER_PREP", "1") == "1"
 )
 if _use_indexer_prep:
-    from lightop.attention import dsv41_indexer_rope_fake_quant
+    try:
+        from lightop.attention import dsv41_indexer_rope_fake_quant
+    except ImportError:
+        # Older LightOp wheels keep the existing HIP/Python RoPE path.
+        _use_indexer_prep = False
 
 
 def _fused_dsv41_kernels(x: torch.Tensor) -> bool:
