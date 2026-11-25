@@ -25,8 +25,14 @@ def keep_complete_terminal_batch(adder, candidate):
     still uses ordinary chunking, so this never prevents forward progress.
     This only selects the batch: it does not alter KV or result accounting.
     """
+    from sglang.srt.runtime_context import get_disagg
+
+    # PD Prefill processes completed requests in its transfer loop and never
+    # calls should_drain(). Keep its ordinary mixed chunk admission so a short
+    # final chunk can share the compute budget with the next request.
     if (
-        not ENABLED
+        get_disagg().disaggregation_mode == "prefill"
+        or not ENABLED
         or not WHOLE_BATCH
         or not adder.can_run_list
         or adder.new_chunked_req is not None

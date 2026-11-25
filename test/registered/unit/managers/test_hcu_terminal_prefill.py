@@ -24,6 +24,10 @@ class TestHcuTerminalPrefill(CustomTestCase):
         self.stack = ExitStack()
         self.stack.enter_context(patch.object(terminal, "ENABLED", True))
         self.stack.enter_context(patch.object(terminal, "WHOLE_BATCH", True))
+        self.disagg = NS(disaggregation_mode="null")
+        self.stack.enter_context(patch(
+            "sglang.srt.runtime_context.get_disagg", return_value=self.disagg
+        ))
         self.addCleanup(self.stack.close)
 
     def scheduler(self):
@@ -79,6 +83,18 @@ class TestHcuTerminalPrefill(CustomTestCase):
         self.assertFalse(terminal.should_drain(scheduler))
         final.inflight_middle_chunks = 0
         self.assertTrue(terminal.should_drain(scheduler))
+
+    def test_pd_prefill_keeps_mixed_chunk_admission(self):
+        final = request(inflight_middle_chunks=1)
+        candidate = request()
+        adder = NS(can_run_list=[final], new_chunked_req=None, dllm_config=None)
+        self.assertTrue(terminal.keep_complete_terminal_batch(adder, candidate))
+        self.disagg.disaggregation_mode = "prefill"
+        before = final.__dict__.copy()
+        self.assertFalse(terminal.keep_complete_terminal_batch(adder, candidate))
+        self.assertEqual(final.__dict__, before)
+        self.disagg.disaggregation_mode = "decode"
+        self.assertTrue(terminal.keep_complete_terminal_batch(adder, candidate))
 
     def test_defer_partial_extra_request_only_after_complete_batch(self):
         adder = NS(can_run_list=[request()], new_chunked_req=None, dllm_config=None)
