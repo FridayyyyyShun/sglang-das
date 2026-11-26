@@ -366,7 +366,7 @@ def _use_segmented_cp_output(tensor, rows, cp_size):
         cp_size != 8
         or not 8192 <= rows <= 32768
         or rows % cp_size
-        or tensor.shape[1:] not in ((5120,), (3, 5120))
+        or tensor.shape[1:] not in ((5120,), (3, 5120), (15360,))
         or tensor.dtype != torch.bfloat16
         or not tensor.is_cuda
         or not _can_reorder_cp_output_inplace(tensor)

@@ -112,5 +112,77 @@ class TestBorrowedWorkspace(CustomTestCase):
                 self.assertIsNone(workspace)
 
 
+    def test_cp_aux_reuses_three_feature_capacity_until_consumer_finishes(self):
+        from sglang.srt.layers.utils import hcu_cp_utils as cp
+
+        aux = self.x.repeat(1, 3)
+        with patch.object(cp, "_use_inplace_cp_output", return_value=True):
+            with normal.reusable_cp_aux_workspace(aux, 8) as workspace:
+                self.assertEqual(workspace.shape, (16, 15360))
+                self.assertEqual(workspace.data_ptr(), self.arena.down.data_ptr())
+                self.assertTrue(self.arena.active)
+                workspace.copy_(aux.repeat(8, 1))
+                expected = workspace.clone()
+                with normal.reusable_cp_gather_workspace(self.x, 8) as other:
+                    self.assertIsNone(other)
+                actual = workspace + 1
+            self.assertFalse(self.arena.active)
+            self.arena.down.fill_(777)
+            torch.testing.assert_close(actual, expected + 1, rtol=0, atol=0)
+        self.event.record.assert_called_once_with(self.stream_a)
+
+    def test_cp_aux_capacity_dtype_alias_and_disabled_fallbacks(self):
+        from sglang.srt.layers.utils import hcu_cp_utils as cp
+
+        aux = self.x.repeat(1, 3)
+        cases = [aux.float(), self.x, aux[:, ::2],
+                 self.arena.down[:6].view(2, 15360),
+                 torch.empty((600, 15360), dtype=torch.bfloat16)]
+        with patch.object(cp, "_use_inplace_cp_output", return_value=True):
+            for value in cases:
+                with self.subTest(shape=value.shape, dtype=value.dtype):
+                    with normal.reusable_cp_aux_workspace(value, 8) as output:
+                        self.assertIsNone(output)
+            with normal.reusable_cp_aux_workspace(aux, 4) as output:
+                self.assertIsNone(output)
+            with patch.object(normal, "REUSE_CP", False):
+                with normal.reusable_cp_aux_workspace(None, 8) as output:
+                    self.assertIsNone(output)
+        with patch.object(cp, "_use_inplace_cp_output", return_value=False), patch.object(
+            cp, "_use_segmented_cp_output", return_value=False
+        ):
+            with normal.reusable_cp_aux_workspace(aux, 8) as output:
+                self.assertIsNone(output)
+
+    def test_cp_aux_cross_stream_wait_and_exception_release(self):
+        from sglang.srt.layers.utils import hcu_cp_utils as cp
+
+        aux = self.x.repeat(1, 3)
+        with patch.object(cp, "_use_inplace_cp_output", return_value=True):
+            with normal.reusable_cp_aux_workspace(aux, 8):
+                pass
+            self.current.return_value = self.stream_b
+            with normal.reusable_cp_aux_workspace(aux, 8):
+                self.stream_b.wait_event.assert_called_once_with(self.event)
+            with self.assertRaisesRegex(RuntimeError, "consumer failed"):
+                with normal.reusable_cp_aux_workspace(aux, 8):
+                    raise RuntimeError("consumer failed")
+        self.assertFalse(self.arena.active)
+        self.event.synchronize.assert_not_called()
+
+    def test_cp_aux_release_records_the_last_consumer_stream(self):
+        from sglang.srt.layers.utils import hcu_cp_utils as cp
+
+        aux = self.x.repeat(1, 3)
+        with patch.object(cp, "_use_inplace_cp_output", return_value=True):
+            with normal.reusable_cp_aux_workspace(aux, 8):
+                self.current.return_value = self.stream_b
+            self.event.record.assert_called_once_with(self.stream_b)
+            self.assertEqual(self.arena._borrow_stream, self.stream_b.cuda_stream)
+            self.current.return_value = self.stream_a
+            with normal.reusable_cp_aux_workspace(aux, 8):
+                self.stream_a.wait_event.assert_called_once_with(self.event)
+
+
 if __name__ == "__main__":
     unittest.main()

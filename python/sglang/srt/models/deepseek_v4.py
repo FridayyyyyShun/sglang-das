@@ -6,7 +6,7 @@ import logging
 import os
 import time
 from array import array
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from types import SimpleNamespace
 from typing import (
     TYPE_CHECKING,
@@ -5061,16 +5061,37 @@ class DeepseekV4Model(nn.Module):
                 hidden_states, self.cp_size, forward_batch, stream
             )
             if capture_dspark:
-                pd_aux_hidden = (
-                    [
+                if isinstance(pd_aux_hidden, list):
+                    pd_aux_hidden = [
                         gather_output(aux, self.cp_size, forward_batch, stream)
                         for aux in pd_aux_hidden
                     ]
-                    if isinstance(pd_aux_hidden, list)
-                    else gather_output(
-                        pd_aux_hidden, self.cp_size, forward_batch, stream
-                    )
-                )
+                else:
+                    output_buffer = None
+                    aux_scope = getattr(self, "_dspark_aux_workspace_scope", None)
+                    if (
+                        _is_hcu
+                        and aux_scope is not None
+                        and is_dsa_prefill_cp_round_robin_split()
+                        and not hcu_cp_tail
+                        and getattr(full_cp_metadata, "gather_index", None) is None
+                    ):
+                        from sglang.srt.layers.moe.hcu_prefill_normal_graph import (
+                            reusable_cp_aux_workspace,
+                        )
+
+                        output_buffer = aux_scope.enter_context(
+                            reusable_cp_aux_workspace(pd_aux_hidden, self.cp_size)
+                        )
+                    if output_buffer is None:
+                        pd_aux_hidden = gather_output(
+                            pd_aux_hidden, self.cp_size, forward_batch, stream
+                        )
+                    else:
+                        pd_aux_hidden = gather_output(
+                            pd_aux_hidden, self.cp_size, forward_batch, stream,
+                            output_buffer=output_buffer,
+                        )
             forward_batch.attn_cp_metadata = full_cp_metadata
 
         if tail is not None and not capture_dspark:
@@ -5711,6 +5732,18 @@ class DeepseekV4ForCausalLM(nn.Module):
                 "get_input_embeddings() is not available in encoder-only mode"
             )
         return self.model.get_input_embeddings()
+
+    @contextmanager
+    def borrow_dspark_aux_workspace(self):
+        # The target returns an arena view. Keep its exclusive lease through
+        # logits processing and the worker's draft KV injection, including errors.
+        previous = getattr(self.model, "_dspark_aux_workspace_scope", None)
+        with ExitStack() as scope:
+            self.model._dspark_aux_workspace_scope = scope
+            try:
+                yield
+            finally:
+                self.model._dspark_aux_workspace_scope = previous
 
     def set_dspark_layers_to_capture(self, layer_ids: List[int]) -> None:
         if self.model is None:

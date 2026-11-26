@@ -7,6 +7,7 @@ dispatch_scatter and combine_gather APIs. No signal-based GEMM overlap is used."
 from contextlib import contextmanager
 from functools import lru_cache
 import json
+import logging
 import os
 from pathlib import Path
 import time
@@ -98,6 +99,9 @@ def _arena_use(arena):
             if complete and ordered:
                 if event is None:
                     event = arena._borrow_event = torch.cuda.Event()
+                # A lease can span target forward and its draft KV consumer.
+                # Record the last consumer's stream, not only the producer's.
+                stream = torch.cuda.current_stream(arena.down.device)
                 event.record(stream)
                 arena._borrow_stream = stream.cuda_stream
         finally:
@@ -163,6 +167,41 @@ def reusable_cp_gather_workspace(x, cp_size):
                    borrowed_bytes=rows * H * 2,
                    lifetime="until_compressor_projection_completes")
         yield arena.down[:rows]
+
+
+@contextmanager
+def reusable_cp_aux_workspace(x, cp_size):
+    """Borrow packed DSpark aux until its draft KV consumer has completed."""
+    if not REUSE_CP or cp_size != WORLD:
+        yield None
+        return
+    if x.ndim != 2 or x.shape[1] != 3 * H or not x.is_contiguous():
+        yield None
+        return
+    from sglang.srt.layers.utils.hcu_cp_utils import (
+        _use_inplace_cp_output,
+        _use_segmented_cp_output,
+    )
+
+    global_rows = x.shape[0] * cp_size
+    arena = _borrow_candidate(x.view(-1, H), global_rows * 3)
+    if arena is None or not (
+        _use_inplace_cp_output(x, global_rows, cp_size)
+        or _use_segmented_cp_output(x, global_rows, cp_size)
+    ):
+        yield None
+        return
+    with _arena_use(arena):
+        if not getattr(arena, "cp_aux_borrow_audited", False):
+            arena.cp_aux_borrow_audited = True
+            logging.getLogger(__name__).info(
+                "DSpark CP aux reuses %.1f MiB of the reserved MoE workspace "
+                "through draft KV injection", global_rows * 3 * H * 2 / 2**20,
+            )
+            _audit(-1, x.shape[0], "cp_aux_workspace",
+                   borrowed_bytes=global_rows * 3 * H * 2,
+                   lifetime="until_draft_kv_injection_completes")
+        yield arena.down[: global_rows * 3].view(global_rows, 3 * H)
 
 
 @contextmanager
