@@ -381,6 +381,25 @@ def _get_target_verify_bs(forward_batch: ForwardBatch) -> int:
 T = TypeVar("T", bound=Optional[torch.Tensor])
 
 
+def _record_hcu_cp_metadata_stream(forward_batch, req_global, pos_global):
+    """Keep scheduler metadata alive until native CP consumers finish reading it."""
+    if not _is_hcu or not req_global.is_cuda or torch.cuda.is_current_stream_capturing():
+        return
+    stream = torch.cuda.current_stream(req_global.device)
+    # These may originate on the scheduler's preparation stream. Native
+    # compression reads them asynchronously on the model stream; without a
+    # record, collection can let the allocator reuse request IDs for positions.
+    for value in (
+        forward_batch.req_pool_indices,
+        forward_batch.extend_seq_lens,
+        forward_batch.positions,
+        req_global,
+        pos_global,
+    ):
+        if value is not None and value.is_cuda:
+            value.record_stream(stream)
+
+
 def _use_dsv41_compact_sparse_prefill_workspace(forward_batch: ForwardBatch) -> bool:
     """Only HCU eager P-worker C1/C2; keep Decode, Graph and TBO unchanged."""
     if not _is_hcu or forward_batch.forward_mode != ForwardMode.EXTEND:
@@ -4238,6 +4257,7 @@ class DeepseekV4AttnBackend(
             )
             req_global = token_req_indices(forward_batch, num_tokens=total)
             pos_global = forward_batch.positions[:total].to(torch.int64)
+        _record_hcu_cp_metadata_stream(forward_batch, req_global, pos_global)
         num_local = sum(q_lens_cpu)
         if run_compressor and layer.compressor is not None:
             keep = getattr(forward_batch, "encoder_swa_compress_rows", None)
@@ -7636,13 +7656,17 @@ class DeepseekV4AttnBackend(
         # q is (b, 1, h_q, d_qk); flash_mla_sparse_fwd takes (s_q, h_q, d_qk).
         q_flat = q.squeeze(1)
 
-        compact_workspace = (
+        # Scratch lifetime and index layout are independent. Packed CP also
+        # executes serially on the supported eager path and overwrites scratch;
+        # retaining the old owner during growth doubles its allocation peak.
+        release_workspace_before_grow = (
             self.is_dsv41
             and _use_dsv41_compact_sparse_prefill_workspace(forward_batch)
         )
         # RequestWindow changes the SWA gather, not compressed logical rows.
         # Its explicit SWA indices share a global suffix (zero per-request
         # offsets), which the TopK packer rebases together with compressed rows.
+        compact_workspace = release_workspace_before_grow
         cache = self.forward_metadata.sparse_prefill_cache
         if cache is not None and (
             (getattr(cache, "compact_seq_lens_cpu", None) is not None)
@@ -7669,7 +7693,8 @@ class DeepseekV4AttnBackend(
         reuse_c2_prefix = False
         if compress_ratio == 0:
             workspace = self.sparse_prefill_workspace.get(
-                cache.swa_token_ids.shape[0], release_before_grow=compact_workspace
+                cache.swa_token_ids.shape[0],
+                release_before_grow=release_workspace_before_grow,
             )
             combined_indices = cache.c0_combined_indices
             combined_lens = cache.c0_combined_lens
@@ -7718,7 +7743,7 @@ class DeepseekV4AttnBackend(
             n_compressed = flat_token_ids.shape[0]
             workspace = self.sparse_prefill_workspace.get(
                 n_compressed + cache.swa_token_ids.shape[0],
-                release_before_grow=compact_workspace,
+                release_before_grow=release_workspace_before_grow,
                 preserve_compressed_prefix=c2_version is not None,
             )
             if c2_version is not None:

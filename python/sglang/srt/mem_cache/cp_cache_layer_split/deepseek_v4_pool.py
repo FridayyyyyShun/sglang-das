@@ -886,12 +886,17 @@ class CpCacheLayerSplitDeepSeekV4TokenToKVPool(
             and static_size is not None
             and not torch.cuda.is_current_stream_capturing()
         )
+        consumer_stream = (
+            torch.cuda.current_stream(indices.device) if async_pages else None
+        )
         # Page-mask all-reduce shares the KV communicator. Keep it off the
         # main stream too, otherwise it serializes Q behind the SWA broadcast.
         # Dynamic nonzero still runs on the original path; only fixed-size
         # selection can be submitted without a device-to-host shape sync.
         with (
-            self._broadcast_slots.launch("extra", layer_id, indices.device)
+            self._broadcast_slots.launch(
+                "extra", layer_id, indices.device, inputs=(indices, read_indices)
+            )
             if async_pages
             else nullcontext()
         ):
@@ -937,6 +942,12 @@ class CpCacheLayerSplitDeepSeekV4TokenToKVPool(
                 static_selected_pages=selected_cache.static_selected_pages,
             )
             self._extra_remapped_layer_id = layer_id
+        if consumer_stream is not None:
+            # These are allocated on the broadcast stream and later read by
+            # Attention on the model stream. A subsequent layer/chunk may drop
+            # the cache references before those reads have executed.
+            selected_cache.selected_pages.record_stream(consumer_stream)
+            self._extra_remapped_indices.record_stream(consumer_stream)
 
     def get_c2_full_read_version(self, layer_id: int) -> Optional[int]:
         """Return the generation of the current layer's complete C2 staging payload."""
