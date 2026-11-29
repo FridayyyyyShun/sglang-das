@@ -19,6 +19,7 @@ import triton
 import triton.language as tl
 
 from sglang.srt.environ import envs
+from sglang.srt.utils.common import hcu_graph_capture_guard
 
 UNIFIED_PREFILL = envs.SGLANG_HCU_DSV41_UNIFIED_PREFILL.get()
 MODE = "graph" if UNIFIED_PREFILL else os.environ.get("SGLANG_DV41_NORMAL_MOE_GRAPH", "off")
@@ -822,13 +823,14 @@ def maybe_forward(module, hidden, forward_batch):
         if entry is None:
             original()
             reference = original().clone()
-            torch.cuda.synchronize()
-            before = torch.cuda.memory_allocated()
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, pool=pools[signature]):
-                value = original()
-                state.result.copy_(value)
-                del value
+            with hcu_graph_capture_guard():
+                torch.cuda.synchronize()
+                before = torch.cuda.memory_allocated()
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, pool=pools[signature]):
+                    value = original()
+                    state.result.copy_(value)
+                    del value
             # Keep the returned buffer outside the pool and release temporary
             # recv metadata; later layer captures may reuse pool allocations.
             state.recv_ids = state.recv_weights = None

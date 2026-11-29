@@ -18,6 +18,7 @@ from sglang.srt.model_executor.runner_utils.pool import (
 )
 from sglang.srt.models import deepseek_v4_mhc as mhc
 from sglang.srt.runtime_context import get_forward, get_parallel
+from sglang.srt.utils.common import hcu_graph_capture_guard
 
 logger = logging.getLogger(__name__)
 
@@ -145,6 +146,7 @@ class HcuBoundedPrefixGraph:
         self.live_rows: Optional[int] = None
         self.log_replays = envs.SGLANG_HCU_BOUNDED_PREFIX_BCG_LOG_REPLAYS.get()
 
+    @hcu_graph_capture_guard()
     def _capture_bucket(self, bucket_rows, live_rows, hidden, positions, ids, global_ids, batch):
         static_hidden = torch.zeros(
             (bucket_rows, *hidden.shape[1:]),
@@ -314,6 +316,7 @@ class HcuBoundedTailMegaGraph:
         self.live_rows: Optional[int] = None
         self.log_replays = envs.SGLANG_HCU_BOUNDED_PREFIX_BCG_LOG_REPLAYS.get()
 
+    @hcu_graph_capture_guard()
     def _capture_bucket(
         self, bucket_rows, has_pre, live_rows, res, pre, positions, ids, global_ids, batch
     ):
