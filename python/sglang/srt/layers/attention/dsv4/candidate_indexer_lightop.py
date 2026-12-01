@@ -166,20 +166,32 @@ class LightopCandidateIndexer:
         assert raw_indices is None
         table = candidate_metadata
         assert isinstance(table, LightopBlockTable), type(table)
-        from lightop.attention import sparse_paged_mqa_logits
+        if inputs.native_int8:
+            from lightop.attention import sparse_paged_mqa_logits
 
-        logits = sparse_paged_mqa_logits(
-            inputs.q_fp4 if inputs.native_int8 else (inputs.q_fp4, inputs.q_sf),
-            inputs.k_cache,
-            inputs.weights,
-            table.valid_lens,
-            table.phys_blocks,
-            self.topk_blocks * self.block_size,
-            is_prefill=False,
-            table_block_size=self.block_size,
-            schedule_meta=table.schedule,
-            clean_logits=False,
-        )
+            logits = sparse_paged_mqa_logits(
+                inputs.q_fp4,
+                inputs.k_cache,
+                inputs.weights,
+                table.valid_lens,
+                table.phys_blocks,
+                self.topk_blocks * self.block_size,
+                is_prefill=False,
+                table_block_size=self.block_size,
+                schedule_meta=table.schedule,
+                clean_logits=False,
+            )
+        else:
+            logits = lightop_indexer.paged_mqa_logits_fp4(
+                (inputs.q_fp4, inputs.q_sf),
+                inputs.k_cache,
+                inputs.weights,
+                table.valid_lens,
+                table.phys_blocks,
+                table.schedule,
+                self.topk_blocks * self.block_size,
+                table_block_size=self.block_size,
+            )
         topk_transform_paged(
             logits,
             table.valid_lens,

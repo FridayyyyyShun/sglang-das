@@ -201,10 +201,10 @@ def indexer_q_operand(attn, q_lora, q_operand, forward_batch):
         return q_lora
     # Only the verified dynamic symmetric W8A8 schemes. A generic
     # supports_prequantized_input flag also covers incompatible FP8 schemes.
-    from sglang.srt.layers.quantization.w8a8_int8 import W8A8Int8LinearMethod
     from sglang.srt.layers.quantization.compressed_tensors.schemes.compressed_tensors_w8a8_int8 import (
         CompressedTensorsW8A8Int8,
     )
+    from sglang.srt.layers.quantization.w8a8_int8 import W8A8Int8LinearMethod
 
     def scheme(linear):
         method = linear.quant_method

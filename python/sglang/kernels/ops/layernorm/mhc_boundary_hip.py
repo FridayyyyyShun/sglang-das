@@ -17,7 +17,7 @@ from sglang.kernels.ops.quantization.rmsnorm_fake_quant_amd_gfx95 import (
     row_major_2d,
 )
 from sglang.srt.environ import envs
-from sglang.srt.utils.common import is_gfx95_supported, is_hip, is_hcu
+from sglang.srt.utils.common import is_gfx95_supported, is_hcu, is_hip
 
 _is_hip = is_hip()
 # CDNA has no tf32: the mixing dot runs in ieee fp32 (the CUDA kernel uses tf32x3)

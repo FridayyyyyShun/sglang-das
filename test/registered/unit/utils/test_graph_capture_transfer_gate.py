@@ -3,6 +3,9 @@ import threading
 import unittest
 
 from sglang.srt.utils.common import _GraphCaptureTransferGate
+from sglang.test.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=3, stage="base-a", runner_config="cpu")
 
 
 class TestGraphCaptureTransferGate(unittest.TestCase):

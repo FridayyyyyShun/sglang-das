@@ -121,6 +121,8 @@ def lightop_paged_indexer_available() -> bool:
 @functools.cache
 def lightop_paired_rows_available() -> bool:
     """True when paged_mqa_logits_fp4 accepts rows_per_request > 1."""
+    if envs.SGLANG_DSV41_HCU_INT8_INDEXER.get():
+        return False
     if not lightop_paged_indexer_available():
         return False
     _, attention = _lightop_modules()

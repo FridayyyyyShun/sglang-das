@@ -5266,7 +5266,10 @@ class DeepseekV4AttnBackend(
     def _use_dense_fp4_prefill_indexer(forward_batch) -> bool:
         return (
             not envs.SGLANG_DSV41_TORCH_PREFILL_INDEXER.get()
-            and _has_dense_fp4_indexer()
+            and (
+                envs.SGLANG_DSV41_HCU_INT8_INDEXER.get()
+                or _has_dense_fp4_indexer()
+            )
             and forward_batch.forward_mode.is_extend()
             and forward_batch.seq_lens_cpu is not None
             and forward_batch.extend_seq_lens_cpu is not None
