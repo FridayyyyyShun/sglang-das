@@ -339,20 +339,43 @@ def _cp_interleave_cycle_within(rows, cp_size, limit):
     return False
 
 
-def _use_inplace_cp_output(tensor, rows=None, cp_size=None):
+def _can_reorder_cp_output_inplace(tensor):
     from sglang.srt.environ import envs
     from sglang.srt.utils import is_hcu
 
-    if not (
+    return (
         envs.SGLANG_DSV4_CP_OUTPUT_INPLACE.get()
         and is_hcu()
         and not (tensor.is_cuda and torch.cuda.is_current_stream_capturing())
-    ):
+    )
+
+
+def _use_inplace_cp_output(tensor, rows=None, cp_size=None):
+    from sglang.srt.environ import envs
+
+    if not _can_reorder_cp_output_inplace(tensor):
         return False
     limit = envs.SGLANG_DSV4_CP_OUTPUT_INPLACE_MAX_CYCLE.get()
     if limit > 0 and rows is not None and cp_size:
         return _cp_interleave_cycle_within(int(rows), int(cp_size), int(limit))
     return True
+
+
+def _use_segmented_cp_output(tensor, rows, cp_size):
+    if (
+        cp_size != 8
+        or not 8192 <= rows <= 32768
+        or rows % cp_size
+        or tensor.shape[1:] not in ((5120,), (3, 5120), (15360,))
+        or tensor.dtype != torch.bfloat16
+        or not tensor.is_cuda
+        or not _can_reorder_cp_output_inplace(tensor)
+    ):
+        return False
+
+    from .hcu_cp_output_chunked import supported_device
+
+    return supported_device(tensor.device)
 
 
 def _interleave_cp_output(output_tensor, cp_size):
@@ -367,6 +390,13 @@ def _interleave_cp_output(output_tensor, cp_size):
         from lightop.attention.cp_output import interleave_cp_output_
 
         return interleave_cp_output_(output_tensor, cp_size)
+    if output_tensor.is_contiguous() and _use_segmented_cp_output(
+        output_tensor, output_tensor.shape[0], cp_size
+    ):
+        from .hcu_cp_output_chunked import launch
+
+        launch(output_tensor.flatten(1))
+        return output_tensor
     out_shape = output_tensor.shape
     return (
         output_tensor.view(cp_size, -1, *out_shape[1:])
@@ -383,7 +413,7 @@ def cp_all_gather_rerange_finish(handle):
 
 
 def cp_all_gather_rerange_output(
-    input_tensor, cp_size, forward_batch, stream, *, chunk_large_output=False
+    input_tensor, cp_size, forward_batch, stream, *, chunk_large_output=False, output_buffer=None
 ):
     """
     # for in-seq-split
@@ -419,9 +449,13 @@ def cp_all_gather_rerange_output(
         gather_index = getattr(forward_batch.attn_cp_metadata, "gather_index", None)
         if (
             chunk_large_output
-            and input_tensor.ndim == 2
+            and output_buffer is None
+            and input_tensor.ndim >= 2
             and gather_index is None
             and not _use_inplace_cp_output(
+                input_tensor, input_tensor.shape[0] * cp_size, cp_size
+            )
+            and not _use_segmented_cp_output(
                 input_tensor, input_tensor.shape[0] * cp_size, cp_size
             )
         ):
@@ -435,15 +469,30 @@ def cp_all_gather_rerange_output(
                 _HCU_GATHER_CHUNK_THRESHOLD_BYTES
             ):
                 # Legacy shards already include CP padding; preserve every row.
-                return _gather_interleaved_tensor_chunked(
-                    input_tensor, cp_size, rows, rows, rows * cp_size
+                # DSPARK auxiliary states retain trailing layer dimensions.
+                # Flatten features for the existing bounded-scratch gather,
+                # then restore shape without a second full global allocation.
+                gathered = _gather_interleaved_tensor_chunked(
+                    input_tensor.flatten(1), cp_size, rows, rows, rows * cp_size
                 )
-        with use_symmetric_memory(
-            get_parallel().attn_cp_group, disabled=not is_allocation_symmetric()
-        ):
-            output_tensor = input_tensor.new_empty(
-                (input_tensor.shape[0] * cp_size, *input_tensor.shape[1:]),
+                return gathered.view(rows * cp_size, *input_tensor.shape[1:])
+        if output_buffer is None:
+            with use_symmetric_memory(
+                get_parallel().attn_cp_group, disabled=not is_allocation_symmetric()
+            ):
+                output_tensor = input_tensor.new_empty(
+                    (input_tensor.shape[0] * cp_size, *input_tensor.shape[1:]),
+                )
+        else:
+            # The caller owns the destination until all consumers finish reading.
+            assert gather_index is None
+            assert output_buffer.shape == (
+                input_tensor.shape[0] * cp_size, *input_tensor.shape[1:]
             )
+            assert output_buffer.dtype == input_tensor.dtype
+            assert output_buffer.device == input_tensor.device
+            assert output_buffer.is_contiguous()
+            output_tensor = output_buffer
         attn_cp_all_gather_into_tensor(
             output_tensor,
             input_tensor,
@@ -454,6 +503,7 @@ def cp_all_gather_rerange_output(
             return output_tensor[gather_index]
         return _interleave_cp_output(output_tensor, cp_size)
 
+    assert output_buffer is None, "External CP destination requires round-robin layout"
     # TODO: Do we need to remove the padding here?
     bs_seq_len, hidden_size = input_tensor.shape
     output_tensor = cp_all_gather_reorganized_into_tensor(

@@ -48,6 +48,11 @@ from sglang.srt.utils import (
 )
 
 _is_hcu = is_hcu()
+_use_hcu_prefill_mhc = (
+    _is_hcu
+    and envs.SGLANG_HCU_DSV41_UNIFIED_PREFILL.get()
+    and envs.SGLANG_HCU_DSV41_UNIFIED_PREFILL_MHC.get()
+)
 _use_lightop = get_bool_env_var("SGLANG_USE_LIGHTOP")
 _hc_mix_stats_opt = envs.SGLANG_HCU_HC_MIX_STATS_OPT.get()
 _use_hcu_hc_mix_stats = _is_hcu and _use_lightop and _hc_mix_stats_opt
@@ -374,6 +379,17 @@ def _mix_stats_impl(hc: HcSubLayer, x: torch.Tensor) -> HcTriplet:
             )
 
             if use_bf16x3:
+                if _use_hcu_prefill_mhc and cfg.cp_prefill and x_flat.shape[0] == 4096:
+                    from sglang.srt.runtime_context import get_forward
+
+                    if get_forward().is_extend_in_batch:
+                        from sglang.kernels.ops.layernorm.hcu_mhc_full_prefill import (
+                            mix_stats,
+                        )
+
+                        stats = mix_stats(hc, x_flat)
+                        if stats is not None:
+                            return stats
                 return hc_mix_stats_sinkhorn_bf16x3(
                     x_flat,
                     bf16_parts,
@@ -707,6 +723,18 @@ def _post_fusion(
     ):
         from sglang.kernels.ops.layernorm.mhc import hcu_mhc_mega_boundary
 
+        if (
+            _use_hcu_prefill_mhc
+            and cfg.cp_prefill
+            and mode.is_extend_without_speculative()
+            and y.shape[0] == 4096
+        ):
+            from sglang.kernels.ops.layernorm.hcu_mhc_full_prefill import boundary
+
+            result = boundary(next_hc, y, residual, pre, post_mix, comb)
+            if result is not None:
+                updated, normalized, stats = result
+                return HcState(updated, pre, HcNormed(normalized), stats)
         updated, normalized, stats = hcu_mhc_mega_boundary(
             y,
             residual,

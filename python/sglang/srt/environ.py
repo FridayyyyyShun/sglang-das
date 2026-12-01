@@ -1195,6 +1195,7 @@ class Envs:
     SGLANG_OPT_DSV41_SMALL_OP_FUSION = EnvBool(False)
     # Eager HCU C1/C2 keeps a compact layout; opt in to TopK-union dequantization.
     SGLANG_DSV41_PREFILL_TOPK_KV_WORKSPACE = EnvBool(True)
+    SGLANG_HCU_DSV41_C2_KV_PREFIX_REUSE = EnvBool(False)
     # Use LightOp pointwise/geometry/output fusion; GEMMs and scorer stay unchanged.
     SGLANG_HCU_PREFILL_SPARSE_FUSION = EnvBool(True)
     SGLANG_USE_FAST_HADAMARD_TRANSFORM = EnvBool(False)
@@ -1203,6 +1204,8 @@ class Envs:
     SGLANG_ENABLE_EPLB_BALANCEDNESS_METRIC = EnvBool(False)
     SGLANG_DSV4_SPLIT_PREFILL_DECODE_MLA = EnvBool(False)
     # HCU W4A8 normal/auto: use low-latency MoE for CP bounded tails that fit.
+    SGLANG_HCU_DSV41_UNIFIED_PREFILL = EnvBool(False)
+    SGLANG_HCU_DSV41_UNIFIED_PREFILL_MHC = EnvBool(True)
     SGLANG_HCU_DSV41_TAIL_MOE_LOW_LATENCY = EnvBool(False)
     SGLANG_HCU_DSV41_TAIL_MOE_CUDA_GRAPH = EnvBool(False)
     # Capture CP8 pre-tail and bounded SWA tail MegaMoE layers with live eager

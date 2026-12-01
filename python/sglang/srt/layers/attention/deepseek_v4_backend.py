@@ -4253,9 +4253,55 @@ class DeepseekV4AttnBackend(
                 )
                 compressor_input = x
             else:
-                compressor_input = cp_materialize_global_token_order(
-                    x.contiguous(), forward_batch, torch.cuda.current_stream()
-                )[:total]
+                from contextlib import nullcontext
+
+                x_cp = x.contiguous()
+                borrow = nullcontext(None)
+                if _is_hcu and keep is None and os.environ.get(
+                    "SGLANG_DV41_CP_GATHER_REUSE_MOE_ARENA", "0"
+                ) == "1":
+                    from sglang.srt.layers.attention.dsa.utils import (
+                        is_dsa_prefill_cp_round_robin_split,
+                    )
+                    from sglang.srt.layers.cp.utils import enable_cp_v2
+                    from sglang.srt.layers.dp_attention import is_allocation_symmetric
+                    from sglang.srt.distributed.device_communicators.pynccl_allocator import (
+                        is_symmetric_memory_enabled,
+                    )
+                    from sglang.srt.batch_overlap.two_batch_overlap import is_tbo_enabled
+                    from sglang.srt.layers.moe.hcu_prefill_normal_graph import (
+                        reusable_cp_gather_workspace,
+                    )
+
+                    if (
+                        not enable_cp_v2()
+                        and is_dsa_prefill_cp_round_robin_split()
+                        and not is_tbo_enabled()
+                        and getattr(cp_meta, "gather_index", None) is None
+                        and not (is_allocation_symmetric() and is_symmetric_memory_enabled())
+                    ):
+                        borrow = reusable_cp_gather_workspace(
+                            x_cp, get_parallel().attn_cp_size
+                        )
+                with borrow as workspace:
+                    if workspace is None:
+                        compressor_input = cp_materialize_global_token_order(
+                            x_cp, forward_batch, torch.cuda.current_stream()
+                        )[:total]
+                    else:
+                        from sglang.srt.layers.utils.hcu_cp_utils import (
+                            cp_all_gather_rerange_output,
+                        )
+
+                        gathered = cp_all_gather_rerange_output(
+                            x_cp, get_parallel().attn_cp_size, forward_batch,
+                            torch.cuda.current_stream(), output_buffer=workspace,
+                        )[:total]
+                        # Keep the original global GEMM rows and private result.
+                        projected = layer.compressor.project(gathered)
+                        compressor_input = x
+                        del gathered
+                del workspace, x_cp
             out_loc_rows = None
             if _is_hcu and keep is not None:
                 if tail is None:
@@ -5535,11 +5581,66 @@ class DeepseekV4AttnBackend(
             if count:
                 requests.append((request, lc, offset, offset + count))
             offset += count
-        step = (
-            min(rows_per_chunk, 65535)
-            if candidate_blocks is not None
-            else rows_per_chunk
-        )
+        step = rows_per_chunk
+        if candidate_blocks is not None:
+            step = min(step, 65535)
+        elif step >= 32:
+            from sglang.srt.layers.attention.mqa_logits_utils import (
+                dsv41_dense_mqa_chunk_rows,
+            )
+
+            # Keep the score-call count while reducing the largest scratch.
+            step = dsv41_dense_mqa_chunk_rows(offset, step)
+        from sglang.kernels.ops.attention import hcu_candidate_token_topk as token_topk
+
+        reuse_limit = 0
+        if (
+            token_topk.ENABLED
+            and publish is not None
+            and candidate_blocks is None
+            and topk == 512
+            and len(q_lens_cpu) == 1
+            and 98304 <= lc_per_req[0] <= 131072
+            and indexer.candidate_topk_blocks == 2048
+            and indexer.candidate_block_size == 8
+            and q.shape[1:] == (32, 128)
+            and q.dtype == torch.bfloat16
+            and q.is_contiguous()
+            and weights.shape == (offset, 32)
+            and weights.is_contiguous()
+            and weights.dtype == torch.float32
+            and kv[1].numel() == lc_per_req[0]
+            and kv[1].dtype == torch.int32
+            and kv[1].is_contiguous()
+            and compress_lens.is_contiguous()
+            and ks.is_contiguous()
+        ):
+            from sglang.kernels.ops.attention.hcu_candidate_publish import ENABLED
+
+            if ENABLED:
+                step, reuse_limit = token_topk.tile_limits(
+                    offset, width, rows_per_chunk, step
+                )
+        prepared = None
+        if (
+            _is_hcu
+            and candidate_blocks is None
+            and reuse_limit == 0
+            and len(lc_per_req) == 1
+            and os.environ.get("SGLANG_DV41_MQA_BF16", "0") == "1"
+        ):
+            from sglang.kernels.ops.attention import hcu_mqa_bf16
+
+            length = lc_per_req[0]
+            prepared_step = hcu_mqa_bf16.budgeted_rows(
+                step, width, length, offset
+            )
+            if hcu_mqa_bf16.eligible(prepared_step, length):
+                prepared = hcu_mqa_bf16.prepare_request(
+                    q, kv, weights, ks, ke, width, length, 0, prepared_step
+                )
+                if prepared is not None:
+                    step = hcu_mqa_bf16.balanced_step(prepared, offset, prepared_step)
         for start in range(0, offset, step):
             end = min(start + step, offset)
             rows = slice(start, end)
@@ -5556,18 +5657,25 @@ class DeepseekV4AttnBackend(
                 if candidate_blocks is not None
                 else None
             )
-            logits = _hcu_dense_fp4_mqa_logits(
-                (q[rows].contiguous(), None),
-                kv,
-                weights[rows].contiguous(),
-                ks[rows].contiguous(),
-                ke[rows].contiguous(),
-                width,
-                candidate_blocks=blocks,
-                candidate_query_lens=[hi - lo for _, _, _, lo, hi in segments]
-                if blocks is not None
-                else None,
+            logits = (
+                hcu_mqa_bf16.score_prepared(prepared, start, end)
+                if prepared is not None
+                else None
             )
+            if logits is None:
+                logits = _hcu_dense_fp4_mqa_logits(
+                    (q[rows].contiguous(), None),
+                    kv,
+                    weights[rows].contiguous(),
+                    ks[rows].contiguous(),
+                    ke[rows].contiguous(),
+                    width,
+                    candidate_blocks=blocks,
+                    candidate_query_lens=[hi - lo for _, _, _, lo, hi in segments]
+                    if blocks is not None
+                    else None,
+                )
+            reuse_ids = None
             for request, lc, base, lo, hi in segments:
                 if not lc:
                     continue
@@ -5591,22 +5699,48 @@ class DeepseekV4AttnBackend(
                             torch.arange(lc, device=q.device)[None, :] >= lens,
                             -torch.inf,
                         )
-                    mask, ids = select_candidate_blocks(
-                        scores,
-                        lens,
-                        indexer.candidate_topk_blocks,
-                        indexer.candidate_block_size,
-                        return_block_ids=True,
+                    # LightOp initializes logits to -inf and only writes
+                    # [ks, ke), so future columns are already masked.
+                    from sglang.kernels.ops.attention.hcu_candidate_publish import (
+                        select_ids,
+                        supports,
                     )
-                    if publish[request].shape[1] == 0 and ids.shape[1] > 0:
-                        publish[request] = torch.empty(
-                            (publish_lens_cpu[request], ids.shape[1]),
-                            dtype=torch.int32,
-                            device=q.device,
+                    if supports(
+                        scores, lens, indexer.candidate_topk_blocks,
+                        indexer.candidate_block_size,
+                    ):
+                        if publish[request].shape[1] == 0:
+                            publish[request] = torch.empty(
+                                (publish_lens_cpu[request], indexer.candidate_topk_blocks),
+                                dtype=torch.int32,
+                                device=q.device,
+                            )
+                        output_ids = publish[request][pub_rows]
+                        select_ids(scores, lens, out=output_ids)
+                        if (
+                            end - start <= reuse_limit
+                            and pub_lo == start
+                            and pub_hi == end
+                        ):
+                            reuse_ids = output_ids
+                    else:
+                        mask, ids = select_candidate_blocks(
+                            scores,
+                            lens,
+                            indexer.candidate_topk_blocks,
+                            indexer.candidate_block_size,
+                            return_block_ids=True,
                         )
-                    if ids.shape[1] > 0:
-                        publish[request][pub_rows].copy_(ids)
-                    del scores, mask, ids
+                        if publish[request].shape[1] == 0 and ids.shape[1] > 0:
+                            publish[request] = torch.empty(
+                                (publish_lens_cpu[request], ids.shape[1]),
+                                dtype=torch.int32,
+                                device=q.device,
+                            )
+                        if ids.shape[1] > 0:
+                            publish[request][pub_rows].copy_(ids)
+                        del mask, ids
+                    del scores
                 elif consume is not None and blocks is None:
                     local_rows = slice(lo - start, hi - start)
                     request_rows = slice(lo - base, hi - base)
@@ -5620,15 +5754,21 @@ class DeepseekV4AttnBackend(
                         ),
                         -torch.inf,
                     )
-            selected = torch.empty(
-                (end - start, topk), dtype=torch.int32, device=q.device
-            )
-            topk_transform_ragged_v2(
-                logits,
-                compress_lens[rows],
-                out_offsets=ks[rows],
-                out_indices=selected,
-            )
+            if reuse_ids is not None:
+                selected = token_topk.select_tokens(
+                    logits, reuse_ids, compress_lens[rows], ks[rows],
+                    q[rows], weights[rows], kv[1],
+                )
+            else:
+                selected = torch.empty(
+                    (end - start, topk), dtype=torch.int32, device=q.device
+                )
+                topk_transform_ragged_v2(
+                    logits,
+                    compress_lens[rows],
+                    out_offsets=ks[rows],
+                    out_indices=selected,
+                )
             dsv41_ragged_topk_postprocess(
                 logits,
                 selected,
@@ -5652,6 +5792,8 @@ class DeepseekV4AttnBackend(
 
     # TODO(candidate): dense-prefill level one / level two inline with masks; move
     # into the candidate indexer as publish_prefill / select_prefill.
+
+
     def _publish_or_consume_candidates(
         self,
         indexer,
@@ -7341,6 +7483,8 @@ class DeepseekV4AttnBackend(
         compressed_valid_count = None
         selected_topk = False
         compressed_topk = None
+        c2_prefix_key = None
+        reuse_c2_prefix = False
         if compress_ratio == 0:
             workspace = self.sparse_prefill_workspace.get(
                 cache.swa_token_ids.shape[0], release_before_grow=compact_workspace
@@ -7381,11 +7525,32 @@ class DeepseekV4AttnBackend(
                             topk=compressed_topk,
                         )
                     )
+            c2_version = None
+            if (
+                selected_topk
+                and compress_ratio == 2
+                and envs.SGLANG_HCU_DSV41_C2_KV_PREFIX_REUSE.get()
+                and is_cp_cache_layer_split_deepseek_v4_pool(token_to_kv_pool)
+            ):
+                c2_version = token_to_kv_pool.get_c2_full_read_version(layer_id)
             n_compressed = flat_token_ids.shape[0]
             workspace = self.sparse_prefill_workspace.get(
                 n_compressed + cache.swa_token_ids.shape[0],
                 release_before_grow=compact_workspace,
+                preserve_compressed_prefix=c2_version is not None,
             )
+            if c2_version is not None:
+                c2_prefix_key = (
+                    cache.c2_prefix_identity,
+                    id(token_to_kv_pool),
+                    c2_version,
+                    id(flat_token_ids),
+                    torch.cuda.current_stream(q.device).cuda_stream,
+                )
+                reuse_c2_prefix = (
+                    self.sparse_prefill_workspace.c2_prefix_key == c2_prefix_key
+                )
+                self.sparse_prefill_workspace.c2_prefix_key = None
             compressed_slice = workspace[:n_compressed]
             swa_slice = workspace[n_compressed:]
 
@@ -7394,13 +7559,25 @@ class DeepseekV4AttnBackend(
             swa_token_ids = token_to_kv_pool.remap_flat_token_ids_for_read(
                 layer_id, swa_token_ids, family="swa"
             )
-            if flat_token_ids is not None:
+            if flat_token_ids is not None and not reuse_c2_prefix:
                 flat_token_ids = token_to_kv_pool.remap_flat_token_ids_for_read(
                     layer_id, flat_token_ids, family="extra"
                 )
 
         swa_k_layout = token_to_kv_pool.get_swa_key_layout()
-        if selected_topk:
+        if c2_prefix_key is not None:
+            if not reuse_c2_prefix:
+                from lightop import dequantize_k_cache_paged_hcu
+
+                # Padded logical rows can map to -1. Attention never reads them.
+                dequantize_k_cache_paged_hcu(
+                    extra_k_cache.view(torch.uint8),
+                    flat_token_ids.clamp_min(0),
+                    compressed_slice,
+                    extra_page_size,
+                    fp8_fnuz=fp8_dtype == torch.float8_e4m3fnuz,
+                )
+        elif selected_topk:
             from lightop.kvcache import dsv4_dequantize_sparse_topk_out
 
             compressed_valid_count = dsv4_dequantize_sparse_topk_out(
@@ -7457,6 +7634,7 @@ class DeepseekV4AttnBackend(
                 out=swa_slice,
                 layout=swa_k_layout,
             )
+        self.sparse_prefill_workspace.c2_prefix_key = c2_prefix_key
         kv = workspace
 
         if cos_sin_cache is not None:

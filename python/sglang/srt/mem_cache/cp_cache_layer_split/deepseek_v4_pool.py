@@ -76,6 +76,7 @@ class CpCacheLayerSplitDeepSeekV4TokenToKVPool(
         self._clear_extra_read_state()
         self._clear_indexer_read_state()
         self._extra_full_read_key: Optional[tuple[int, int]] = None
+        self._extra_read_version = 0
 
         # SWA, C128, and page-table-driven C4/indexer selections are constant
         # within one forward. Sparse C4 indices remain layer-specific.
@@ -420,6 +421,7 @@ class CpCacheLayerSplitDeepSeekV4TokenToKVPool(
         if broadcast_kind == "extra":
             # All Extra ratios alias the same staging storage.
             self._extra_full_read_key = None
+            self._extra_read_version += 1
         if broadcast_kind == "extra" and not in_broadcast_slot:
             # A zero-query rank can skip attention and leave the previous extra
             # broadcast active. Drain it before the owner's compact copy writes
@@ -935,6 +937,16 @@ class CpCacheLayerSplitDeepSeekV4TokenToKVPool(
                 static_selected_pages=selected_cache.static_selected_pages,
             )
             self._extra_remapped_layer_id = layer_id
+
+    def get_c2_full_read_version(self, layer_id: int) -> Optional[int]:
+        """Return the generation of the current layer's complete C2 staging payload."""
+        if (
+            self.compression_ratios[layer_id] == 2
+            and self._extra_staging_layer_id == layer_id
+            and self._extra_full_read_key == (2, self.source_layer_of(layer_id))
+        ):
+            return self._extra_read_version
+        return None
 
     def _rebuild_compressed_layer_mapping_for_cp(self) -> None:
         """``compress_layer_id`` counts only layers owned by this CP rank."""

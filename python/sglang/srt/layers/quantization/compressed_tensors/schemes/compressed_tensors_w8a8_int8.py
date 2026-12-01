@@ -6,6 +6,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import os
+from functools import lru_cache
 from typing import Callable, Optional
 
 import torch
@@ -36,6 +37,9 @@ __all__ = ["CompressedTensorsW8A8Int8", "NPUCompressedTensorsW8A8Int8"]
 
 _is_cuda = is_cuda()
 _is_hcu = is_hcu()
+_use_dsv41_dense_prefill_blaslt = (
+    _is_hcu and os.getenv("SGLANG_DV41_DENSE_PREFILL", "off") == "hipblaslt"
+)
 if _is_hcu:
     from lightop.quant import per_token_quant_int8
 
@@ -53,6 +57,44 @@ def _use_kme_hipblaslt(device: torch.device) -> bool:
     device_props = torch.cuda.get_device_properties(device)
     gcn_arch = getattr(device_props, "gcnArchName", "").split(":")[0]
     return gcn_arch == "gfx928"
+
+
+@lru_cache(maxsize=None)
+def _is_gfx936_80cu(device: torch.device) -> bool:
+    props = torch.cuda.get_device_properties(device)
+    return props.gcnArchName.split(":")[0] == "gfx936" and props.multi_processor_count == 80
+
+
+def _dsv41_prefill_blaslt(a, b, scale_a, scale_b, out_dtype, bias):
+    # This is the measured CP8 full-chunk wq_b shape.
+    if (
+        bias is not None
+        or out_dtype != torch.bfloat16
+        or a.shape != (4096, 1280)
+        or b.shape != (1280, 32768)
+        or a.dtype != torch.int8
+        or b.dtype != torch.int8
+        or a.device.type != "cuda"
+        or b.device != a.device
+        or a.stride() != (1280, 1)
+        or b.stride() != (1, 1280)
+        or scale_a.shape != (4096, 1)
+        or scale_b.shape != (32768, 1)
+        or scale_a.dtype != torch.float32
+        or scale_b.dtype != torch.float32
+        or scale_a.device != a.device
+        or scale_b.device != a.device
+        or not scale_a.is_contiguous()
+        or not scale_b.is_contiguous()
+        or not _is_gfx936_80cu(a.device)
+    ):
+        return None
+    from lightop._lmslim_native.quantize.quant_ops import hipblaslt_w8a8_channelwise_gemm
+
+    ok, output = hipblaslt_w8a8_channelwise_gemm(
+        a, b.t(), scale_a, scale_b, 4096, 32768, 1280, "NT", out_dtype
+    )
+    return output.view(4096, 32768) if ok else None
 
 
 class CompressedTensorsW8A8Int8(CompressedTensorsLinearScheme):
@@ -335,6 +377,18 @@ class CompressedTensorsW8A8Int8(CompressedTensorsLinearScheme):
             x_q, x_scale = per_token_quant_int8(x)
 
         # return quant_ops.custom_scaled_mm(x_q, layer.weight, x_scale, layer.weight_scale, out_dtype=output_dtype, bias=bias)
+
+        if (
+            _use_dsv41_dense_prefill_blaslt
+            and self.w8a8_strategy == 1
+            and self.strategy == QuantizationStrategy.CHANNEL
+            and self.prequantized_input_eligible
+        ):
+            output = _dsv41_prefill_blaslt(
+                x_q, layer.weight, x_scale, layer.weight_scale, output_dtype, bias
+            )
+            if output is not None:
+                return output
 
         if self.w8a8_strategy == 1:
             m = x_q.shape[0]

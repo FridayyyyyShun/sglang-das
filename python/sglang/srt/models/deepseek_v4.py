@@ -6,7 +6,7 @@ import logging
 import os
 import time
 from array import array
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from types import SimpleNamespace
 from typing import (
     TYPE_CHECKING,
@@ -2549,31 +2549,39 @@ class MQALayer(MqaAttentionBase):
                     forward_batch=forward_batch,
                 )
             elif use_cp:
-                # every rank writes the whole chunk's window KV with the fused fp32 store
+                # Store native global KV, or send packed rows to the LayerSplit owner.
                 if qkv_a is not None:
                     kv = qkv_a[..., self.q_lora_rank :]
                 else:
                     kv, _ = self.wkv(x_linear)
-                kv = cp_materialize_global_token_order(
-                    kv.contiguous(),
-                    forward_batch,
-                    torch.cuda.current_stream(),
+                from sglang.srt.layers.utils.hcu_swa_packed_cp import maybe_store
+
+                packed = _is_hcu and maybe_store(
+                    kv, positions, forward_batch, attn_backend,
+                    get_token_to_kv_pool(), self.layer_id,
+                    self.kv_norm.weight.data, self.eps, self.freqs_cis,
                 )
-                tail = attn_backend.forward_metadata.late_layer_tail
-                global_positions = (
-                    tail.pos_global
-                    if tail is not None
-                    else forward_batch.positions[: kv.shape[0]]
-                )
-                get_token_to_kv_pool().set_swa_key_buffer_radix_fused_norm_rope(
-                    layer_id=self.layer_id,
-                    swa_loc=attn_backend.get_swa_out_cache_loc(forward_batch),
-                    kv=kv,
-                    kv_weight=self.kv_norm.weight.data,
-                    eps=self.eps,
-                    freqs_cis=self.freqs_cis,
-                    positions=global_positions,
-                )
+                if not packed:
+                    kv = cp_materialize_global_token_order(
+                        kv.contiguous(),
+                        forward_batch,
+                        torch.cuda.current_stream(),
+                    )
+                    tail = attn_backend.forward_metadata.late_layer_tail
+                    global_positions = (
+                        tail.pos_global
+                        if tail is not None
+                        else forward_batch.positions[: kv.shape[0]]
+                    )
+                    get_token_to_kv_pool().set_swa_key_buffer_radix_fused_norm_rope(
+                        layer_id=self.layer_id,
+                        swa_loc=attn_backend.get_swa_out_cache_loc(forward_batch),
+                        kv=kv,
+                        kv_weight=self.kv_norm.weight.data,
+                        eps=self.eps,
+                        freqs_cis=self.freqs_cis,
+                        positions=global_positions,
+                    )
                 kv = None
             elif in_replay_tail_graph():
                 assert not fuse_q_rope
@@ -4430,6 +4438,7 @@ class DeepseekV4Model(nn.Module):
                     return residual, pre, tail
                 if (
                     _is_hcu
+                    and not envs.SGLANG_HCU_DSV41_UNIFIED_PREFILL.get()
                     and envs.SGLANG_HCU_DSV41_TAIL_MOE_CUDA_GRAPH.get()
                     and envs.SGLANG_HCU_DSV41_TAIL_MOE_LOW_LATENCY.get()
                     and get_moe_a2a_backend().is_deepep()
@@ -5002,7 +5011,7 @@ class DeepseekV4Model(nn.Module):
             from sglang.kernels.ops.layernorm.mhc import hc_combine
 
             hidden_states = hc_combine(
-                pre_hc_head.float(), last_pre, self.hc_mult, hidden_states.dtype
+                pre_hc_head, last_pre, self.hc_mult, hidden_states.dtype
             )
         else:
             hidden_states = self.hc_head(
@@ -5024,7 +5033,23 @@ class DeepseekV4Model(nn.Module):
             full_cp_metadata = forward_batch.attn_cp_metadata
             if hcu_cp_tail:
                 forward_batch.attn_cp_metadata = tail.cp_metadata
-            if _is_hcu and capture_dspark and self.dspark_layers_to_capture:
+            if (
+                (
+                    hcu_cp_tail
+                    or (
+                        _is_hcu
+                        and tail is None
+                        and forward_batch.forward_mode.is_extend_without_speculative()
+                    )
+                )
+                and not capture_dspark
+                and forward_batch.spec_info is None
+                and not forward_batch.capture_hidden_mode.need_capture()
+            ):
+                # The logits processor uses normalized states in this mode.
+                # Mid-chunk prefill may still have the entire chunk in pre-HC.
+                pre_hc_head = None
+            elif _is_hcu and capture_dspark and self.dspark_layers_to_capture:
                 # set_dspark_layers_to_capture also enables logits aux capture,
                 # which replaces pre-HC states in logits_from_body_output.
                 pre_hc_head = None
@@ -5036,16 +5061,37 @@ class DeepseekV4Model(nn.Module):
                 hidden_states, self.cp_size, forward_batch, stream
             )
             if capture_dspark:
-                pd_aux_hidden = (
-                    [
+                if isinstance(pd_aux_hidden, list):
+                    pd_aux_hidden = [
                         gather_output(aux, self.cp_size, forward_batch, stream)
                         for aux in pd_aux_hidden
                     ]
-                    if isinstance(pd_aux_hidden, list)
-                    else gather_output(
-                        pd_aux_hidden, self.cp_size, forward_batch, stream
-                    )
-                )
+                else:
+                    output_buffer = None
+                    aux_scope = getattr(self, "_dspark_aux_workspace_scope", None)
+                    if (
+                        _is_hcu
+                        and aux_scope is not None
+                        and is_dsa_prefill_cp_round_robin_split()
+                        and not hcu_cp_tail
+                        and getattr(full_cp_metadata, "gather_index", None) is None
+                    ):
+                        from sglang.srt.layers.moe.hcu_prefill_normal_graph import (
+                            reusable_cp_aux_workspace,
+                        )
+
+                        output_buffer = aux_scope.enter_context(
+                            reusable_cp_aux_workspace(pd_aux_hidden, self.cp_size)
+                        )
+                    if output_buffer is None:
+                        pd_aux_hidden = gather_output(
+                            pd_aux_hidden, self.cp_size, forward_batch, stream
+                        )
+                    else:
+                        pd_aux_hidden = gather_output(
+                            pd_aux_hidden, self.cp_size, forward_batch, stream,
+                            output_buffer=output_buffer,
+                        )
             forward_batch.attn_cp_metadata = full_cp_metadata
 
         if tail is not None and not capture_dspark:
@@ -5055,9 +5101,10 @@ class DeepseekV4Model(nn.Module):
                 hidden_states = _scatter_global_tail_rows(
                     tail=tail, rows=hidden_states, num_tokens=num_tokens
                 )
-                pre_hc_head = _scatter_global_tail_rows(
-                    tail=tail, rows=pre_hc_head, num_tokens=num_tokens
-                )
+                if pre_hc_head is not None:
+                    pre_hc_head = _scatter_global_tail_rows(
+                        tail=tail, rows=pre_hc_head, num_tokens=num_tokens
+                    )
             else:
                 num_tokens = input_ids.shape[0]
                 hidden_states = _scatter_tail_rows(
@@ -5686,6 +5733,18 @@ class DeepseekV4ForCausalLM(nn.Module):
             )
         return self.model.get_input_embeddings()
 
+    @contextmanager
+    def borrow_dspark_aux_workspace(self):
+        # The target returns an arena view. Keep its exclusive lease through
+        # logits processing and the worker's draft KV injection, including errors.
+        previous = getattr(self.model, "_dspark_aux_workspace_scope", None)
+        with ExitStack() as scope:
+            self.model._dspark_aux_workspace_scope = scope
+            try:
+                yield
+            finally:
+                self.model._dspark_aux_workspace_scope = previous
+
     def set_dspark_layers_to_capture(self, layer_ids: List[int]) -> None:
         if self.model is None:
             raise AttributeError(
@@ -6043,6 +6102,10 @@ class DeepseekV4ForCausalLM(nn.Module):
         self.post_load_weights()
 
     def precompile_kernels_after_loading(self) -> None:
+        if _is_hcu:
+            from sglang.srt.layers.moe.hcu_prefill_normal_graph import reserve_for_model
+
+            reserve_for_model(self)
         from sglang.srt.layers.moe.mega_moe import (
             build_mega_moe_shared_weights,
             should_fuse_mega_moe_shared_experts,

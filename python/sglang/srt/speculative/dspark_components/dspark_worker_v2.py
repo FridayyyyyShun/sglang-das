@@ -1004,6 +1004,18 @@ class DSparkWorkerV2(BaseSpecWorker):
     def _forward_prefill(
         self, batch: ScheduleBatch, on_publish, pp_proxy_tensors=None
     ) -> GenerationBatchResult:
+        borrow_aux = None
+        if _is_hcu and self._is_pd_prefill and self._draft_is_moe:
+            borrow_aux = getattr(
+                self.target_worker.model_runner.model,
+                "borrow_dspark_aux_workspace", None,
+            )
+        with borrow_aux() if borrow_aux is not None else nullcontext():
+            return self._forward_prefill_impl(batch, on_publish, pp_proxy_tensors)
+
+    def _forward_prefill_impl(
+        self, batch: ScheduleBatch, on_publish, pp_proxy_tensors=None
+    ) -> GenerationBatchResult:
         if batch.forward_mode.is_idle():
             return self._forward_idle_prefill(
                 batch=batch,

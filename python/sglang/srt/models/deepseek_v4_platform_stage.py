@@ -375,7 +375,10 @@ class NonCudaDecoderMixin:
         if (
             _is_hcu
             and prepared._use_cp
-            and envs.SGLANG_HCU_DSV41_TAIL_MOE_LOW_LATENCY.get()
+            and (
+                envs.SGLANG_HCU_DSV41_TAIL_MOE_LOW_LATENCY.get()
+                or envs.SGLANG_HCU_DSV41_UNIFIED_PREFILL.get()
+            )
             and get_moe_a2a_backend().is_deepep()
         ):
             tail = get_attn_backend().forward_metadata.late_layer_tail
