@@ -585,6 +585,9 @@ class Envs:
     SGLANG_DSPARK_EMBED_IN_GRAPH = EnvBool(True)
     SGLANG_DSPARK_OPT_MARKOV_W2_BF16 = EnvBool(True)
     SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD = EnvBool(True)
+    # gfx938 DSV4.1 BF16/channelwise FP8 Markov: fused lookup/projection/top-1.
+    # Opt in until token parity and decode latency are validated on hardware.
+    SGLANG_DSPARK_OPT_DSV41_FUSED_MARKOV = EnvBool(False)
     # With the TP-sharded markov_w2, run the draft's vocab all-gathers (each
     # step's per-shard token candidates, and the step logits sampling keeps) over
     # the NVLink push collective (CustomAllReduceV2's multicast plane) instead of
