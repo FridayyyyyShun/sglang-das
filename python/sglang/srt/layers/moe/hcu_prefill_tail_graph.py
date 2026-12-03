@@ -12,6 +12,7 @@ import torch.distributed as dist
 
 from sglang.srt.layers.moe.hcu_prefill_normal_graph import _supported_device
 from sglang.srt.runtime_context import get_exec, get_forward, get_parallel
+from sglang.srt.utils.common import hcu_graph_capture_guard
 
 logger = logging.getLogger(__name__)
 
@@ -146,10 +147,11 @@ def maybe_forward(module, x, forward_batch):
 
             original()
             reference = original().clone()
-            torch.cuda.synchronize()
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, pool=_pools[device]):
-                output = original()
+            with hcu_graph_capture_guard():
+                torch.cuda.synchronize()
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, pool=_pools[device]):
+                    output = original()
             graph.replay()
             matches = torch.tensor(
                 int(torch.equal(output, reference)), dtype=torch.int32, device="cpu"

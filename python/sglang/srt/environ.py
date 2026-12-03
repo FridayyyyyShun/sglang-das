@@ -1162,6 +1162,8 @@ class Envs:
     # Opt-in: DSV4.1 decode/verify on HCU runs the Triton fused mHC boundary instead of
     # lightop stats + aiter post + combine; prefill keeps the lightop path.
     SGLANG_HCU_FUSED_MHC_BOUNDARY = EnvBool(False)
+    # Use block32 mHC scheduling for qualified gfx936 shapes without extra padding.
+    SGLANG_HCU_DSV41_MHC_BLOCK32 = EnvBool(True)
     SGLANG_USE_LIGHTOP_MOE_SUM_MUL_ADD = EnvBool(False)
     SGLANG_USE_OPT_CAT = EnvBool(False)
     SGLANG_USE_FUSED_MLA_CAT = EnvBool(False)
@@ -1188,12 +1190,17 @@ class Envs:
     # DSV4.1 low-ratio decode/verify indexer on HCU via the paged path on LightOp;
     # falls back to the slot-based path when LightOp lacks the paged operators.
     SGLANG_USE_LIGHTOP_DSV41_PAGED_INDEXER = EnvBool(True)
+    # Reuse compatible per-token INT8 Q operands on HCU decode/verify paths.
+    SGLANG_HCU_DSV41_REUSE_INDEXER_Q_INT8 = EnvBool(True)
     # HCU block selection on dense logits; 0 keeps the block-amax + top-k path.
     SGLANG_USE_LIGHTOP_DSV41_CANDIDATE_BLOCKS = EnvBool(True)
     # Consume Prefill candidates directly from the paged index-K cache on HCU.
     SGLANG_HCU_PREFILL_PAGED_SPARSE = EnvBool(True)
     # Existing packed INT8 service projections and their consumer layout.
     SGLANG_DSV41_INT8_SERVICE_OPT = EnvBool(False)
+    # Opt-in gfx936 W4A8 masked HIPC scheduling for measured DSV4.1 shapes.
+    # Requires a DeepGEMM build accepting MODE/PERSISTENT_MULTIPLIER config.
+    SGLANG_HCU_DSV41_W4A8_HIPC_TUNING = EnvBool(False)
     # DSV4.1 prefill/decode normalization, layout, staging and quantization fusions.
     SGLANG_OPT_DSV41_SMALL_OP_FUSION = EnvBool(False)
     # Eager HCU C1/C2 keeps a compact layout; opt in to TopK-union dequantization.
@@ -1921,6 +1928,9 @@ class Envs:
     # instead of the TF32 one on HCU. LightOp's kernel also accepts fewer rows.
     SGLANG_DSV4_HC_BF16X3_MIN_ROWS = EnvInt(128)
     SGLANG_OPT_USE_TILELANG_INDEXER = EnvBool(False)
+    # DSV4.1 low-ratio Indexer: INT8 K cache, Q/K preparation and LightOp scoring.
+    # False keeps the existing FP4 path; enable consistently on P and D.
+    SGLANG_DSV41_HCU_INT8_INDEXER = EnvBool(False)
     # Store the DSV4 C4 indexer K cache as signed INT8 plus one FP32 scale
     # per token on HCU gfx936. The packed page ABI remains 132 bytes/token.
     # Enabling this also requires the native LightOp INT8 Paged MQA consumer;

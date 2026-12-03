@@ -229,6 +229,8 @@ from sglang.srt.runtime_context import (
     get_mm,
     get_parallel,
     get_platform,
+    get_spec,
+    max_speculative_num_draft_tokens,
 )
 from sglang.srt.utils import (
     LazyValue,
@@ -1297,9 +1299,19 @@ class MqaAttentionBase(nn.Module):
                 else 0
             )
         )
+        # Overlap may compute a final speculative block beyond the request's
+        # public context limit before its completion is retired. Match the KV
+        # allocator's two-block reservation without changing RoPE frequencies
+        # or the externally advertised context length.
+        rope_cache_len = config.max_position_embeddings
+        if get_spec().speculative_algorithm == "DSPARK":
+            speculative_width = max_speculative_num_draft_tokens()
+            if speculative_width is None or speculative_width <= 0:
+                raise ValueError("DSPARK RoPE requires a resolved positive draft width")
+            rope_cache_len += 2 * int(speculative_width)
         self.rope_kwargs = dict(
             dim=self.qk_rope_head_dim,
-            seqlen=config.max_position_embeddings,
+            seqlen=rope_cache_len,
             original_seq_len=original_seq_len,
             base=self.rope_base,
             factor=scaling.get("factor", 1.0),
@@ -2035,7 +2047,11 @@ class MQALayer(MqaAttentionBase):
                 attn_backend.forward_low_ratio_sources(
                     layer=self,
                     x=x,
-                    q_lora=q_lora,
+                    q_lora=(
+                        _hip.indexer_q_operand(self, q_lora, q_for_wqb, forward_batch)
+                        if _is_hcu
+                        else q_lora
+                    ),
                     positions=positions,
                     forward_batch=forward_batch,
                     run_compressor=False,
@@ -2278,6 +2294,7 @@ class MQALayer(MqaAttentionBase):
         k_rope_out: Optional[torch.Tensor] = None,
         overlap_layer_split_prefetch: bool = False,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        q_for_wqb = None
         x_linear = x_quant if x_quant is not None else x
         if self.fuse_wqa_wkv:
             qkv_a, _ = self.wqkv_a(x_linear)
@@ -2616,7 +2633,11 @@ class MQALayer(MqaAttentionBase):
                 attn_backend.forward_low_ratio_sources(
                     layer=self,
                     x=x,
-                    q_lora=q_lora,
+                    q_lora=(
+                        _hip.indexer_q_operand(self, q_lora, q_for_wqb, forward_batch)
+                        if _is_hcu and not use_cp
+                        else q_lora
+                    ),
                     positions=positions,
                     forward_batch=forward_batch,
                 )

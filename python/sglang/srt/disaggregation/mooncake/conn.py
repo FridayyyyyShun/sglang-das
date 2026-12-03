@@ -90,7 +90,7 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils import is_hcu
-from sglang.srt.utils.common import get_bool_env_var
+from sglang.srt.utils.common import get_bool_env_var, hcu_graph_transfer_guard
 from sglang.srt.utils.network import NetworkAddress
 
 logger = logging.getLogger(__name__)
@@ -1080,9 +1080,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             return 0
 
         src_addrs, dst_addrs, lengths = zip(*transfer_blocks)
-        return self.engine.batch_transfer_sync(
-            mooncake_session_id, list(src_addrs), list(dst_addrs), list(lengths)
-        )
+        with hcu_graph_transfer_guard():
+            return self.engine.batch_transfer_sync(
+                mooncake_session_id, list(src_addrs), list(dst_addrs), list(lengths)
+            )
 
     def _state_stride_mismatch(
         self,
@@ -1291,6 +1292,27 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 return False, mismatch
         return fully_checked, None
 
+    def _owns_v4_replicated_indexer_transfer(self, key) -> bool:
+        """Send CP-replicated low-ratio Indexer keys once per decode peer.
+
+        LayerSplit keeps c1/c2 Indexer data (and separate scales, if present)
+        replicated for local TopK. Main KV remains layer-sharded. Restrict the
+        owner rule to the CP-only, single-PP layout; other layouts retain the
+        existing transfer path. Every CP still sends its state/aux data and
+        completion notification, so decode's all-CP completion gate is intact.
+        """
+        replicated = key[0] in (
+            "c1_indexer", "c2_indexer", "c1_indexer_scale", "c2_indexer_scale"
+        )
+        return not (
+            replicated
+            and self.cp_cache_layer_split
+            and self.disaggregation_mode == DisaggregationMode.PREFILL
+            and self.attn_cp_size > 1
+            and self.attn_tp_size == self.pp_size == 1
+            and 0 < self.attn_cp_rank < self.attn_cp_size
+        )
+
     def _send_kvcache_generic(
         self,
         mooncake_session_id: str,
@@ -1374,7 +1396,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 src_layout, dst_layout, item_lens, dst_item_lens
             )
             layers_params = [
-                (src_data_ptrs[i], dst_data_ptrs[j], item_lens[i]) for i, j in pairs
+                (src_data_ptrs[i], dst_data_ptrs[j], item_lens[i])
+                for i, j in pairs
+                if state_type is not None
+                or self._owns_v4_replicated_indexer_transfer(src_layout[i])
             ]
         elif _uses_flat_entry_layout(
             mla_backend=self.is_mla_backend or self.is_hybrid_mla_backend,
@@ -2126,9 +2151,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             dst_addr_list = dst_slice_addrs.reshape(-1).tolist()
             total_slices = len(src_addr_list)
             length_list = [transfer_slice_len] * total_slices
-            return self.engine.batch_transfer_sync(
-                mooncake_session_id, src_addr_list, dst_addr_list, length_list
-            )
+            with hcu_graph_transfer_guard():
+                return self.engine.batch_transfer_sync(
+                    mooncake_session_id, src_addr_list, dst_addr_list, length_list
+                )
 
         futures = [
             executor.submit(process_layer_tp_aware, src_layer_ptr, dst_layer_ptr)
