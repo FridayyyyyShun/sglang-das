@@ -509,8 +509,8 @@ class Envs:
     SGLANG_VALIDATE_MAMBA_REPLAY_STATE_INDICES = EnvBool(False)
     SGLANG_GDN_DECODE_FUSION_LOG_LAYER_HITS = EnvBool(False)
     SGLANG_GDN_DECODE_FUSION_VERIFY_REAL_TENSORS = EnvBool(False)
-    # Prefer LightOp for supported HCU paged KV-cache extend workloads.
-    # Set to false to restore the native allocator kernel.
+    # Prefer available LightOp kernels for HCU paged KV Extend/Decode allocation.
+    # Otherwise SGLANG_KVALLOC_KERNEL selects the native/Triton fallback.
     SGLANG_LIGHTOP_KVALLOC_KERNEL = EnvBool(True)
     # NaN-fill the unified memory pool at boot (debug repro switch).
     SGLANG_DEBUG_POISON_POOL = EnvBool(False)
