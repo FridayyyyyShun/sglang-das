@@ -1512,6 +1512,25 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         )
 
         self._maybe_prepack_bf16_main_proj()
+        self._refresh_hcu_mhc_weight_cache()
+
+    def _refresh_hcu_mhc_weight_cache(self) -> None:
+        # Draft weights have their own loader. Prepare the same packed mHC
+        # operands as the target before any graph captures their addresses.
+        if _is_hcu and envs.SGLANG_HCU_LIGHTOP_FUSE_MHC.get():
+            for stage in self.stages:
+                stage.refresh_mhc_norm_weight_cache()
+            logger.info(
+                "DSpark HCU mHC packed FFN weights: %d/%d stages",
+                sum(stage.ffn_hc is not None and stage.ffn_hc.fn_packed is not None
+                    for stage in self.stages),
+                len(self.stages),
+            )
+
+    def post_ipc_weight_load(self) -> None:
+        # IPC maps parameters without re-entering load_weights; derived mHC
+        # operands and boundary references are local to this process.
+        self._refresh_hcu_mhc_weight_cache()
 
     def _maybe_prepack_bf16_main_proj(self) -> None:
         if not (
