@@ -232,6 +232,7 @@ class NonCudaDecoderMixin:
                 next=self.next_boundary if seam_open else None,
                 world_size=self.mlp.tp_size,
                 precomputed=precomputed,
+                mode=forward_batch.forward_mode,
             )
 
         return run_ffn_hc(run_attn_hc(state))

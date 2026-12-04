@@ -1156,6 +1156,7 @@ class Envs:
     SGLANG_HCU_DSV41_BF16_MAIN_PROJ_PREPACK = EnvBool(False)
     SGLANG_HCU_HC_MIX_STATS_OPT = EnvBool(True)
     SGLANG_HCU_MEGA_MHC_OPT = EnvBool(True)
+    SGLANG_HCU_LIGHTOP_FUSE_MHC = EnvBool(False)
     # Opt-in: DSV4.1 decode/verify on HCU runs the Triton fused mHC boundary instead of
     # lightop stats + aiter post + combine; prefill keeps the lightop path.
     SGLANG_HCU_FUSED_MHC_BOUNDARY = EnvBool(False)
