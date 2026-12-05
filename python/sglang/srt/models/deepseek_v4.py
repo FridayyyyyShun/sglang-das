@@ -3516,10 +3516,45 @@ class DeepseekV4DecoderLayerBase(nn.Module):
                         )
         if self.hc_pre_from_prev_sublayer:
             previous_packed = self.ffn_hc.fn_packed
+            previous_attn = self.attn_hc.fn_packed
             self._init_hyper_connections()
             if _is_hcu:
                 packed = mhc.prepare_hcu_mega_weight(self.ffn_hc, previous_packed)
                 self.ffn_hc = self.ffn_hc._replace(fn_packed=packed)
+                if envs.SGLANG_HCU_LIGHTOP_FUSE_MHC.get() and self.engram is None:
+                    attn_packed = mhc.prepare_hcu_mega_weight(self.attn_hc, previous_attn)
+                    self.attn_hc = self.attn_hc._replace(fn_packed=attn_packed)
+        if (
+            _is_hcu
+            and self.hc_pre_from_prev_sublayer
+            and envs.SGLANG_HCU_LIGHTOP_FUSE_MHC.get()
+        ):
+            # LightOp's [96,K] pack contains planar BF16 high/middle in rows
+            # [48:72]/[72:96]. They use exactly the same rounding as the first
+            # two BF16x3 components. Keep low and the TF32 fallback unchanged.
+            for name in ("attn", "ffn"):
+                hc = getattr(self, f"{name}_hc")
+                attr = f"_hc_{name}_bf16_parts"
+                parts = getattr(self, attr)
+                packed = hc.fn_packed
+                if (
+                    parts is not None
+                    and packed is not None
+                    and packed.dtype == torch.bfloat16
+                    and packed.is_contiguous()
+                    and packed.shape == (96, self.hc_attn_fn.shape[1])
+                    and len(parts) == 3
+                    and all(
+                        part.dtype == torch.bfloat16
+                        and part.shape == (24, packed.shape[1])
+                        and part.device == packed.device
+                        and part.is_contiguous()
+                        for part in parts
+                    )
+                ):
+                    shared = (packed[48:72], packed[72:96], parts[2])
+                    setattr(self, attr, shared)
+                    setattr(self, f"{name}_hc", hc._replace(bf16_parts=shared))
         # The fuse gates and boundaries snapshot load-time facts; weight updates
         # re-run this, so drop them and re-resolve on the next forward.
         self.__dict__.pop("_can_fuse_attn_mhc", None)
