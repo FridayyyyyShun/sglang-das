@@ -71,15 +71,20 @@ class IndexerInputs:
     """One index-source layer's operands on the paged fp4 decode path (one query
     row per request, or per draft token under verify)."""
 
-    q_fp4: torch.Tensor  # [rows, 1, heads, 64] int8, packed fp4
-    q_sf: torch.Tensor  # [rows, 1, heads] int32, packed ue8m0
-    k_cache: torch.Tensor  # [pages, page_size, 1, 68] uint8, the layer's index-K pool
+    q_fp4: torch.Tensor  # FP4 [R,1,H,64], or native INT8/E4M3FN [R,1,H,128]
+    q_sf: torch.Tensor  # FP4 UE8M0, or native FP32 Q scales folded into weights
+    k_cache: torch.Tensor  # uint8 [pages,page_size,1,68 or 132], page-planar
     weights: torch.Tensor  # [rows, heads] bf16/fp32 head weights
     metadata: PagedIndexerMetadata  # this ratio's lengths, page table and plans
     # [rows] int, one request id per query row, the rows of one request
     # consecutive (verify: its draft tokens); None = every row its own request
     request_ids: Optional[torch.Tensor] = None
     native_int8: bool = False
+    native_fp8: bool = False
+
+    @property
+    def native_8bit(self) -> bool:
+        return self.native_int8 or self.native_fp8
 
     @property
     def num_rows(self) -> int:

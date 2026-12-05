@@ -315,7 +315,7 @@ class PagedIndexerMetadata:
         from sglang.kernels.ops.attention.dsv4 import lightop_indexer
 
         if (
-            envs.SGLANG_DSV41_HCU_INT8_INDEXER.get()
+            lightop_indexer.native_indexer_enabled()
             or self.compress_ratio not in (1, 2)
             or self.row_chunk > 0
             or self.use_prefill_cuda_graph

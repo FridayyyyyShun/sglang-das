@@ -1933,6 +1933,9 @@ class Envs:
     # DSV4.1 low-ratio Indexer: INT8 K cache, Q/K preparation and LightOp scoring.
     # False keeps the existing FP4 path; enable consistently on P and D.
     SGLANG_DSV41_HCU_INT8_INDEXER = EnvBool(False)
+    # Native E4M3FN Q/K and scoring on gfx938; mutually exclusive with INT8.
+    # Requires LightOp ca46ae5 or newer. Enable consistently on P and D.
+    SGLANG_DSV41_HCU_FP8_INDEXER = EnvBool(False)
     # Store the DSV4 C4 indexer K cache as signed INT8 plus one FP32 scale
     # per token on HCU gfx936. The packed page ABI remains 132 bytes/token.
     # Enabling this also requires the native LightOp INT8 Paged MQA consumer;

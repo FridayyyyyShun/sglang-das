@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
+from sglang.kernels.ops.attention.dsv4.lightop_indexer import native_indexer_enabled
 from sglang.srt.arg_groups.overrides import resolving_view
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.configs.model_config import (
@@ -1254,11 +1255,11 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
             self.cp_draft_layers = len(cfg.hf_text_config.dspark_target_layer_ids)
             assert self.cp_draft_layers > 0, "DSPARK draft layer count is required"
         self.swa_priced_layers = self.num_layers_total
-        # Low-ratio Indexer storage follows its FP4/INT8 switch independently
+        # Low-ratio Indexer storage follows its FP4/INT8/FP8 selection independently
         # of the C4 cache dtype; account for payload and scale bytes together.
         self.low_ratio_index_bytes = get_dsv4_indexer_bytes_per_token(
             self.indexer_head_dim,
-            use_fp4_indexer=not envs.SGLANG_DSV41_HCU_INT8_INDEXER.get(),
+            use_fp4_indexer=not native_indexer_enabled(),
         )
         if self.use_cp_cache_layer_split:
             from sglang.srt.mem_cache.cp_cache_layer_split.deepseek_v4_layout import (

@@ -16,9 +16,10 @@ the kernels change:
 Every call takes device tensors only and allocates nothing data dependent, so
 the path is graph capturable.
 
-With SGLANG_DSV41_HCU_INT8_INDEXER enabled, the same full-range and candidate
-selectors use INT8 queries and the 132-byte-per-token INT8/FP32-scale K pool.
-The INT8 wrappers below consume those buffers directly without FP4 conversion.
+SGLANG_DSV41_HCU_INT8_INDEXER or SGLANG_DSV41_HCU_FP8_INDEXER selects native
+INT8 or E4M3FN Q/K with one FP32 K scale per token (132 B/token). E4M3FN
+requires gfx938 and LightOp ca46ae5f29ac8e717621b1f13c1b8fa08e086089.
+The LightOp APIs consume these buffers directly without FP4 conversion.
 """
 
 from __future__ import annotations
@@ -43,6 +44,14 @@ DEFAULT_CANDIDATE_BLOCK_SIZE = 8
 _REQUIRED_ABI = 2
 # First ABI taking rows_per_request (verify rows scored in pairs, one KV read).
 _PAIRED_ROWS_ABI = 3
+
+
+def native_indexer_enabled() -> bool:
+    """Whether the low-ratio Indexer owns native INT8 or E4M3FN buffers."""
+    return (
+        envs.SGLANG_DSV41_HCU_INT8_INDEXER.get()
+        or envs.SGLANG_DSV41_HCU_FP8_INDEXER.get()
+    )
 
 
 @functools.cache
@@ -87,8 +96,8 @@ def lightop_paged_indexer_available() -> bool:
     """Check the LightOp kernels required by the selected Indexer cache format."""
     if not _is_hcu:
         return False
-    if envs.SGLANG_DSV41_HCU_INT8_INDEXER.get():
-        validate_int8_indexer()
+    if native_indexer_enabled():
+        validate_native_indexer()
         return True
     if not envs.SGLANG_USE_LIGHTOP_DSV41_PAGED_INDEXER.get():
         return False
@@ -121,7 +130,7 @@ def lightop_paged_indexer_available() -> bool:
 @functools.cache
 def lightop_paired_rows_available() -> bool:
     """True when paged_mqa_logits_fp4 accepts rows_per_request > 1."""
-    if envs.SGLANG_DSV41_HCU_INT8_INDEXER.get():
+    if native_indexer_enabled():
         return False
     if not lightop_paged_indexer_available():
         return False
@@ -143,38 +152,51 @@ def _int32_lens(lens: torch.Tensor) -> torch.Tensor:
 
 
 @functools.cache
-def validate_int8_indexer() -> None:
-    """Fail at initialization if the requested INT8 cache cannot be consumed."""
+def validate_native_indexer(device=None) -> None:
+    """Reject incompatible formats, hardware and LightOp builds before use."""
+    fp8 = envs.SGLANG_DSV41_HCU_FP8_INDEXER.get()
+    if fp8 and envs.SGLANG_DSV41_HCU_INT8_INDEXER.get():
+        raise ValueError(
+            "SGLANG_DSV41_HCU_FP8_INDEXER and SGLANG_DSV41_HCU_INT8_INDEXER "
+            "are mutually exclusive"
+        )
+    kind = "FP8 E4M3" if fp8 else "INT8"
     if not _is_hcu:
-        raise RuntimeError("INT8 Indexer requires HCU LightOp")
+        raise RuntimeError(f"{kind} Indexer requires HCU LightOp")
+    if fp8:
+        properties = torch.cuda.get_device_properties(device)
+        if getattr(properties, "gcnArchName", "").split(":")[0] != "gfx938":
+            raise RuntimeError("FP8 E4M3 Indexer requires gfx938")
     modules = _lightop_modules()
     if modules is None:
-        raise RuntimeError("INT8 Indexer requires a LightOp build with INT8 kernels")
+        raise RuntimeError(f"{kind} Indexer requires a rebuilt LightOp extension")
     op, attention = modules
+    suffix = "fp8" if fp8 else "int8"
     for name in (
-        "dsv41_indexer_rope_int8",
+        f"dsv41_indexer_rope_{suffix}",
+        # E4M3FN gather reuses the byte-copy INT8 native operator.
         "dsv41_gather_index_k_int8",
-        "_indexer_logits_paged_int8",
+        f"_indexer_logits_paged_{suffix}",
         "prefill_sparse_native_prepare_query",
         "dsv41_candidate_block_table",
     ):
         if not hasattr(op, name):
-            raise RuntimeError(f"INT8 Indexer requires rebuilt LightOp: {name}")
+            raise RuntimeError(f"{kind} Indexer requires rebuilt LightOp: {name}")
     for name in (
-        "dsv41_indexer_rope_int8",
-        "dsv41_gather_index_k_int8",
+        f"dsv41_indexer_rope_{suffix}",
+        f"dsv41_gather_index_k_{suffix}",
         "paged_mqa_logits",
         "sparse_paged_mqa_logits",
         "dsv41_candidate_block_table",
         "mqa_logits",
     ):
         if not hasattr(attention, name):
-            raise RuntimeError(f"INT8 Indexer requires LightOp attention API: {name}")
-    if getattr(op, "_indexer_logits_paged_int8_abi", 0) < 1:
+            raise RuntimeError(f"{kind} Indexer requires LightOp attention API: {name}")
+    if not fp8 and getattr(op, "_indexer_logits_paged_int8_abi", 0) < 1:
         raise RuntimeError("INT8 Indexer requires LightOp paged/consumer ABI 1")
 
 
-def paged_mqa_logits_int8(
+def paged_mqa_logits_native(
     q: torch.Tensor,
     k_cache: torch.Tensor,
     weights: torch.Tensor,
@@ -183,11 +205,26 @@ def paged_mqa_logits_int8(
     max_context_len: int,
     table_block_size: int,
 ) -> torch.Tensor:
-    """Full/source-layer INT8 scoring through LightOp's existing paged API."""
+    """Score full/source layers directly from matching native 8-bit Q/K."""
     from lightop.attention import paged_mqa_logits
 
     if table_block_size != k_cache.shape[1]:
-        raise ValueError("full INT8 Indexer page table must match its storage page")
+        raise ValueError("native Indexer page table must match its storage page")
+    if q.dtype == torch.float8_e4m3fn:
+        from lightop.attention import sparse_paged_mqa_logits
+
+        # The unified API also handles dense rows with no candidate table.
+        # Unlike legacy paged_mqa_logits it explicitly selects the FP8 kernel.
+        return sparse_paged_mqa_logits(
+            q,
+            k_cache,
+            weights,
+            _int32_lens(context_lens),
+            block_table,
+            max_context_len,
+            table_block_size=table_block_size,
+            clean_logits=False,
+        )
     return paged_mqa_logits(
         q,
         k_cache.view(torch.int8),
@@ -201,10 +238,10 @@ def paged_mqa_logits_int8(
     )
 
 
-def mqa_logits_int8_chunk(
+def mqa_logits_native_chunk(
     q, kv, weights, lengths, lc_per_req, segments, start, end, width
 ):
-    """Score an INT8 Prefill tile while preserving request-local columns.
+    """Score an INT8/E4M3FN Prefill tile while preserving request-local columns.
 
     K payloads and scales are gathered once without dequantization. The score
     buffer is bounded by the caller's existing Prefill workspace budget.
@@ -230,9 +267,20 @@ def mqa_logits_int8_chunk(
             kv_scale=kv[1][keys],
             clean_logit=True,
             D_out=logits[lo - start : hi - start],
-            native_int8=True,
+            **(
+                {"native_fp8": True}
+                if q.dtype == torch.float8_e4m3fn
+                else {"native_int8": True}
+            ),
         )
     return logits
+
+
+# Preserve imports used by existing INT8 integrations. Native selection still
+# follows the requested cache format / Q dtype in the shared implementation.
+validate_int8_indexer = validate_native_indexer
+paged_mqa_logits_int8 = paged_mqa_logits_native
+mqa_logits_int8_chunk = mqa_logits_native_chunk
 
 
 # The planner splits rows every 4 * block_kv positions; paged_mqa_logits_fp4

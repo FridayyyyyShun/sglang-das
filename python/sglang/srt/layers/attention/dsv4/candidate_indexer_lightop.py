@@ -71,8 +71,8 @@ class LightopCandidateIndexer:
     ) -> LightopBlockTable:
         metadata = inputs.metadata
         seq_lens = _int32_lens(metadata.compressed_seq_lens)
-        if inputs.native_int8:
-            logits = lightop_indexer.paged_mqa_logits_int8(
+        if inputs.native_8bit:
+            logits = lightop_indexer.paged_mqa_logits_native(
                 inputs.q_fp4,
                 inputs.k_cache,
                 inputs.weights,
@@ -103,7 +103,7 @@ class LightopCandidateIndexer:
         with torch.cuda.stream(self.alt_stream):
             self.alt_stream.wait_event(producer_ready)
             table = self._block_table(
-                logits, seq_lens, metadata, native_int8=inputs.native_int8
+                logits, seq_lens, metadata, native_8bit=inputs.native_8bit
             )
             # select_decode reads these on the main stream
             for t in (table.phys_blocks, table.valid_lens, table.schedule):
@@ -132,7 +132,7 @@ class LightopCandidateIndexer:
         logits: torch.Tensor,
         seq_lens: torch.Tensor,
         metadata,
-        native_int8: bool = False,
+        native_8bit: bool = False,
     ) -> LightopBlockTable:
         phys_blocks, valid_lens = lightop_indexer.candidate_block_table(
             logits,
@@ -143,7 +143,7 @@ class LightopCandidateIndexer:
             self.block_size,
         )
         schedule = None
-        if not native_int8 and lightop_indexer.schedule_rows_supported(
+        if not native_8bit and lightop_indexer.schedule_rows_supported(
             valid_lens.numel()
         ):
             # One route per row: select_decode's TB=8 kernel never pairs
@@ -166,7 +166,7 @@ class LightopCandidateIndexer:
         assert raw_indices is None
         table = candidate_metadata
         assert isinstance(table, LightopBlockTable), type(table)
-        if inputs.native_int8:
+        if inputs.native_8bit:
             from lightop.attention import sparse_paged_mqa_logits
 
             logits = sparse_paged_mqa_logits(

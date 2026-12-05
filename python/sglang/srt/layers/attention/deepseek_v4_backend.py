@@ -54,9 +54,10 @@ from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
 from sglang.kernels.ops.attention.dsv4.lightop_indexer import (
     lightop_paged_indexer_available,
     lightop_paired_rows_available,
-    mqa_logits_int8_chunk,
-    paged_mqa_logits_int8,
-    validate_int8_indexer,
+    mqa_logits_native_chunk,
+    native_indexer_enabled,
+    paged_mqa_logits_native,
+    validate_native_indexer,
 )
 from sglang.kernels.ops.attention.dsv4.metadata_kernel import (
     fill_all_compressed_indices,
@@ -1751,19 +1752,16 @@ class DeepseekV4AttnBackend(
         # HCU runs the paged (page_table + context_lens + schedule) decode indexer
         # on LightOp when it provides every kernel the model needs; otherwise it
         # keeps the slot-based path.
-        if envs.SGLANG_DSV41_HCU_INT8_INDEXER.get():
-            validate_int8_indexer()
+        if native_indexer_enabled():
+            validate_native_indexer()
         self.use_lightop_paged_indexer: bool = (
             _is_hcu
             and lightop_paged_indexer_available()
             and (candidate_topk_blocks <= 0 or self.candidate_indexer is not None)
         )
-        if (
-            envs.SGLANG_DSV41_HCU_INT8_INDEXER.get()
-            and not self.use_lightop_paged_indexer
-        ):
+        if native_indexer_enabled() and not self.use_lightop_paged_indexer:
             raise RuntimeError(
-                "INT8 Indexer requires the native LightOp paged/candidate path"
+                "Native 8-bit Indexer requires the native LightOp paged/candidate path"
             )
         self.MAX_SEQ_LEN_FOR_CAPTURE = self.req_to_token.shape[1]
 
@@ -2319,6 +2317,7 @@ class DeepseekV4AttnBackend(
         """Whether ratio-1/2 sources use captured projections and indexer metadata."""
         return (
             bool(self.low_ratios)
+            and not native_indexer_enabled()
             and has_dense_fp4_indexer()
             and is_sm100_or_newer()
             and get_parallel().attn_cp_size == 1
@@ -4700,12 +4699,8 @@ class DeepseekV4AttnBackend(
             out_loc = core.c2_out_loc
 
         indexer = layer.indexer
-        if (
-            indexer is not None
-            and indexer.owns_k
-            and envs.SGLANG_DSV41_HCU_INT8_INDEXER.get()
-        ):
-            self._store_low_ratio_index_k_int8(
+        if indexer is not None and indexer.owns_k and native_indexer_enabled():
+            self._store_low_ratio_index_k_native(
                 pool, layer, latent, pos, out_loc, layer.compress_ratio
             )
             return
@@ -4870,15 +4865,21 @@ class DeepseekV4AttnBackend(
         return partner_kv, partner_score
 
     @staticmethod
-    def _store_low_ratio_index_k_int8(
+    def _store_low_ratio_index_k_native(
         pool, layer, latent, positions, locations, ratio=1
     ):
-        from lightop.attention import dsv41_indexer_rope_int8
+        from lightop import attention
+
+        prepare = (
+            attention.dsv41_indexer_rope_fp8
+            if envs.SGLANG_DSV41_HCU_FP8_INDEXER.get()
+            else attention.dsv41_indexer_rope_int8
+        )
 
         indexer = layer.indexer
-        # Projection and norm feed RoPE/INT8 directly without FP4 fake quantization.
+        # Preserve the pre-RoPE values; LightOp quantizes once to INT8 or E4M3FN.
         k = indexer.forward_wk(latent).view(-1, 1, 128)
-        dsv41_indexer_rope_int8(
+        prepare(
             k,
             layer.freqs_cis,
             positions,
@@ -4891,12 +4892,18 @@ class DeepseekV4AttnBackend(
         )
 
     @staticmethod
-    def _prepare_low_ratio_index_q_int8(indexer, q_lora, x, frequencies, positions):
-        from lightop.attention import dsv41_indexer_rope_int8
+    def _prepare_low_ratio_index_q_native(indexer, q_lora, x, frequencies, positions):
+        from lightop import attention
+
+        prepare = (
+            attention.dsv41_indexer_rope_fp8
+            if envs.SGLANG_DSV41_HCU_FP8_INDEXER.get()
+            else attention.dsv41_indexer_rope_int8
+        )
 
         q, _ = indexer.wq_b(q_lora)
         q = q.view(q.shape[0], indexer.n_local_heads, 128)
-        return dsv41_indexer_rope_int8(
+        return prepare(
             q,
             frequencies,
             positions,
@@ -4923,10 +4930,10 @@ class DeepseekV4AttnBackend(
         )
         freqs = layer.freqs_cis[group_pos]
         # Publish Indexer keys from the pre-RoPE latent in the selected cache
-        # format: INT8 with FP32 scales, or the original per-32 ue8m0 FP4.
+        # format: INT8/E4M3FN with FP32 scales, or per-32 UE8M0 FP4.
         if layer.indexer is not None and layer.indexer.owns_k:
-            if envs.SGLANG_DSV41_HCU_INT8_INDEXER.get():
-                self._store_low_ratio_index_k_int8(
+            if native_indexer_enabled():
+                self._store_low_ratio_index_k_native(
                     pool, layer, latent, group_pos, slots
                 )
             elif (
@@ -5256,9 +5263,9 @@ class DeepseekV4AttnBackend(
         ):
             self._low_ratio_index_topk_extend(layer, x, q_lora, pos, forward_batch)
         else:
-            if envs.SGLANG_DSV41_HCU_INT8_INDEXER.get():
+            if native_indexer_enabled():
                 raise RuntimeError(
-                    "INT8 Indexer requires native dense/paged Prefill metadata"
+                    "Native 8-bit Indexer requires native dense/paged Prefill metadata"
                 )
             self._low_ratio_index_topk_torch(layer, x, q_lora, req, pos)
 
@@ -5266,10 +5273,7 @@ class DeepseekV4AttnBackend(
     def _use_dense_fp4_prefill_indexer(forward_batch) -> bool:
         return (
             not envs.SGLANG_DSV41_TORCH_PREFILL_INDEXER.get()
-            and (
-                envs.SGLANG_DSV41_HCU_INT8_INDEXER.get()
-                or _has_dense_fp4_indexer()
-            )
+            and (native_indexer_enabled() or _has_dense_fp4_indexer())
             and forward_batch.forward_mode.is_extend()
             and forward_batch.seq_lens_cpu is not None
             and forward_batch.extend_seq_lens_cpu is not None
@@ -5386,9 +5390,15 @@ class DeepseekV4AttnBackend(
                 budget_bytes=_TORCH_INDEXER_SCORE_BUDGET_BYTES,
             ):
                 return
-        if envs.SGLANG_DSV41_HCU_INT8_INDEXER.get():
+        if native_indexer_enabled():
             from lightop import dsv41_mqa_prefill_metadata
-            from lightop.attention import dsv41_gather_index_k_int8
+            from lightop import attention
+
+            gather = (
+                attention.dsv41_gather_index_k_fp8
+                if envs.SGLANG_DSV41_HCU_FP8_INDEXER.get()
+                else attention.dsv41_gather_index_k_int8
+            )
             from sglang.srt.layers.attention.mqa_logits_utils import (
                 dsv41_mqa_logits_rows_per_chunk,
             )
@@ -5427,10 +5437,8 @@ class DeepseekV4AttnBackend(
                 prepared.compress_lens,
                 prepared.k_slots,
             )
-            kv = dsv41_gather_index_k_int8(
-                pool.get_index_k_with_scale_buffer(layer.layer_id), k_slots
-            )
-            q, _, weights = self._prepare_low_ratio_index_q_int8(
+            kv = gather(pool.get_index_k_with_scale_buffer(layer.layer_id), k_slots)
+            q, _, weights = self._prepare_low_ratio_index_q_native(
                 indexer, q_lora, x, layer.freqs_cis, pos
             )
             width = ceil_align(max(lc_per_req), 4)
@@ -5456,7 +5464,7 @@ class DeepseekV4AttnBackend(
                 raw_indices,
                 None,
                 rows_per_chunk,
-                native_int8=True,
+                native_8bit=True,
             )
         page_indices.fill_(-1)
         if raw_indices is not None:
@@ -5686,7 +5694,7 @@ class DeepseekV4AttnBackend(
         raw_indices,
         candidate_blocks,
         rows_per_chunk,
-        native_int8=False,
+        native_8bit=False,
     ) -> None:
         from lightop.attention import dsv41_ragged_topk_postprocess
 
@@ -5755,7 +5763,7 @@ class DeepseekV4AttnBackend(
 
         reuse_limit = 0
         if (
-            not native_int8
+            not native_8bit
             and token_topk.ENABLED
             and publish is not None
             and candidate_blocks is None
@@ -5785,7 +5793,7 @@ class DeepseekV4AttnBackend(
         prepared = None
         if (
             _is_hcu
-            and not native_int8
+            and not native_8bit
             and candidate_blocks is None
             and reuse_limit == 0
             and len(lc_per_req) == 1
@@ -5819,8 +5827,8 @@ class DeepseekV4AttnBackend(
                 if candidate_blocks is not None
                 else None
             )
-            if native_int8:
-                logits = mqa_logits_int8_chunk(
+            if native_8bit:
+                logits = mqa_logits_native_chunk(
                     q,
                     kv,
                     weights,
@@ -6124,7 +6132,7 @@ class DeepseekV4AttnBackend(
             k_cache.shape[0],
             page_size,
             1,
-            132 if envs.SGLANG_DSV41_HCU_INT8_INDEXER.get() else 68,
+            132 if native_indexer_enabled() else 68,
         )
 
         lens = metadata.compressed_seq_lens
@@ -6202,8 +6210,8 @@ class DeepseekV4AttnBackend(
             and pos.is_contiguous()
             and (fuse_small_ops or not _has_native_hcu_rope_fake_quant())
         )
-        if envs.SGLANG_DSV41_HCU_INT8_INDEXER.get():
-            q_fp4, q_sf, weights = self._prepare_low_ratio_index_q_int8(
+        if native_indexer_enabled():
+            q_fp4, q_sf, weights = self._prepare_low_ratio_index_q_native(
                 indexer, q_lora, x, layer.freqs_cis, pos
             )
             q = q_fp4
@@ -6252,7 +6260,7 @@ class DeepseekV4AttnBackend(
             bs,
             1,
             indexer.n_local_heads,
-            128 if envs.SGLANG_DSV41_HCU_INT8_INDEXER.get() else 64,
+            128 if native_indexer_enabled() else 64,
         )
         q_sf = q_sf.view(bs, 1, indexer.n_local_heads)
 
@@ -6264,8 +6272,8 @@ class DeepseekV4AttnBackend(
             k_cache.shape[0],
             page_size,
             1,
-            132 if envs.SGLANG_DSV41_HCU_INT8_INDEXER.get() else 68,
-        )  # FP4: 64 payload + 4 scales; INT8: 128 payload + one FP32 scale.
+            132 if native_indexer_enabled() else 68,
+        )  # FP4: 68 B/token; INT8/E4M3FN: 128 B payload + one FP32 scale.
 
         page_indices = core.sparse_page_indices(ratio)
         raw_indices = core.sparse_raw_indices(ratio)
@@ -6276,6 +6284,7 @@ class DeepseekV4AttnBackend(
             weights,
             metadata,
             native_int8=envs.SGLANG_DSV41_HCU_INT8_INDEXER.get(),
+            native_fp8=envs.SGLANG_DSV41_HCU_FP8_INDEXER.get(),
             request_ids=req,  # one per query row; verify rows of a request share one
         )
         candidate_layer = not _every_request_fits()
@@ -6292,8 +6301,8 @@ class DeepseekV4AttnBackend(
                 self.candidate_indexer.publish_decode(inputs, page_indices, raw_indices)
             )
             return
-        if inputs.native_int8:
-            logits = paged_mqa_logits_int8(
+        if inputs.native_8bit:
+            logits = paged_mqa_logits_native(
                 inputs.q_fp4,
                 inputs.k_cache,
                 inputs.weights,

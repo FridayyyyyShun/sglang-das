@@ -81,6 +81,56 @@ pip install -e "python[srt]" --no-deps --no-build-isolation
 
 运行结束后，可在 workflow 日志中查看测试 ref、runner label、容器名、suite、include_file、model_name、timeout、分片配置和最终执行命令。job summary 会展示本次配置和结果；artifact `hcu-manual-model-test-<run_id>` 会上传 `summary.md`、最终命令和 `run.log`。
 
+## DeepSeek-V4.1 原生 FP8 E4M3 Indexer（可选）
+
+低压缩比 C1/C2 Indexer 可以通过 `SGLANG_DSV41_HCU_FP8_INDEXER=1` 使用原生
+E4M3FN Q/K、FP32 scale 和 FP32 logits。默认关闭，保留现有 FP4 路径。
+仅支持 **gfx938**，与 `SGLANG_DSV41_HCU_INT8_INDEXER=1` 互斥。
+这与主 attention 的 FP8 KV cache、FP8 权重以及 FP4 scorer 内部使用 FP8 MMAC
+是不同的设置。
+
+先在服务使用的 Python/HIP/DTK 环境中构建并安装
+[LightOp FP8 Indexer 分支](https://github.com/aivictor0901-tech/lightop-new/tree/feat/fp8-e4m3-indexer-20261130)，
+至少包含提交 `ca46ae5f29ac8e717621b1f13c1b8fa08e086089`。SGLang 直接调用
+该分支的 `dsv41_indexer_rope_fp8`、`dsv41_gather_index_k_fp8`、
+`sparse_paged_mqa_logits` 和 `mqa_logits(native_fp8=True)`；HIP 算子仍由
+LightOp 构建提供，不会因更新 SGLang 源码而自动升级。
+
+```shell
+# 添加到原有 DeepSeek-V4.1 启动命令所在环境；PD 两端均需一致。
+export SGLANG_DSV41_HCU_FP8_INDEXER=1
+export SGLANG_DSV41_HCU_INT8_INDEXER=0
+```
+
+Q/K 从 RoPE 的 BF16 结果量化一次，scale 为 `max(amax, 1e-6) / 448`，
+Q scale 折入 head weights。K 使用每页先 payload、后 FP32 scale 的布局，
+每 token 为 128 字节 E4M3FN 加 4 字节 scale，共 132 字节；原 FP4 为 68 字节。
+容量估算已同步调整，但这只涉及 Indexer K，并非整个模型 KV cache 都翻倍。
+格式改变会改变数值结果；需要在目标模型上复测精度和服务性能。
+
+Decode/Verify 的全量及候选评分、Prefill 的 dense/chunked 与 paged sparse
+路径均按该格式分派。FP8 全量分页评分使用 LightOp 的统一 sparse API，
+不传候选表，以明确选择原生 FP8 内核。旧 FP4 captured-projection 路径不用于
+原生 8-bit Indexer；HCU 继续通过现有的 eager break 处理 Prefill sources。
+`SGLANG_HCU_PREFILL_PAGED_SPARSE=0` 仍可关闭 Prefill sparse 优化并走 native dense。
+
+启用 FP8 时，PD 布局标识追加 FP8 Indexer 格式，避免把同为 132 字节的 INT8
+和 FP8 混用；关闭 FP8 时保留原有 FP4/INT8 布局标识。
+P/D 应一起升级并使用相同设置，切换格式时重新启动服务和重新生成缓存。
+
+```shell
+# CPU 接口与分派回归
+python -m pytest -q test/registered/unit/models/test_dsv41_fp8_indexer.py \
+  test/registered/unit/models/test_dsv41_decode_migration.py
+# gfx938 数值 smoke test（其它架构跳过）
+python -m pytest -q test/registered/kernels/ops/attention/test_dsv41_hcu_fp8_indexer.py
+# 完整的 LightOp 数值/图重放覆盖在其源码仓库运行
+python -m pytest -q test/ci_tests/test_dsv41_fp8_indexer.py
+```
+
+接入依据：LightOp 上述固定提交的 Python API、pybind、paged scorer 和 CI 测试；
+框架侧复用本仓库 `95c3a0c0b0` 的 native INT8 Prefill/Decode 路径。
+
 ## PD 分离
 
 ### Requirements

@@ -48,7 +48,7 @@ class TestIndexerCompatibility(unittest.TestCase):
             topk_transform_paged=Mock(),
         )
         inputs = SimpleNamespace(
-            native_int8=False,
+            native_8bit=False,
             q_fp4=object(),
             q_sf=object(),
             k_cache=object(),
@@ -80,7 +80,7 @@ class TestIndexerCompatibility(unittest.TestCase):
             topk_transform_paged=Mock(),
         )
         inputs = SimpleNamespace(
-            native_int8=True,
+            native_8bit=True,
             q_fp4=object(),
             q_sf=object(),
             k_cache=object(),
@@ -101,7 +101,7 @@ class TestIndexerCompatibility(unittest.TestCase):
         paired = load(
             "kernels/ops/attention/dsv4/lightop_indexer.py",
             "lightop_paired_rows_available",
-            envs=SimpleNamespace(SGLANG_DSV41_HCU_INT8_INDEXER=flag(True)),
+            native_indexer_enabled=lambda: True,
             lightop_paged_indexer_available=lambda: True,
             _lightop_modules=lambda: (SimpleNamespace(), SimpleNamespace()),
             _PAIRED_ROWS_ABI=2,
@@ -125,9 +125,9 @@ class TestIndexerCompatibility(unittest.TestCase):
                     "srt/layers/attention/deepseek_v4_backend.py",
                     "_use_dense_fp4_prefill_indexer",
                     envs=SimpleNamespace(
-                        SGLANG_DSV41_HCU_INT8_INDEXER=flag(native),
                         SGLANG_DSV41_TORCH_PREFILL_INDEXER=flag(forced_torch),
                     ),
+                    native_indexer_enabled=lambda: native,
                     _has_dense_fp4_indexer=lambda: fp4,
                 )
                 self.assertEqual(admit(batch), expected)

@@ -10,6 +10,7 @@ from typing import Callable, Optional
 
 import torch
 
+from sglang.kernels.ops.attention.dsv4.lightop_indexer import native_indexer_enabled
 from sglang.srt.environ import envs
 from sglang.srt.utils import is_hcu
 
@@ -34,6 +35,9 @@ def prefill_paged_sparse_enabled() -> bool:
         return envs.SGLANG_HCU_PREFILL_PAGED_SPARSE.get()
     if not envs.SGLANG_HCU_PREFILL_PAGED_SPARSE.get():
         return False
+    # The gfx938 exclusion below was measured for the FP4 consumer.
+    if envs.SGLANG_DSV41_HCU_FP8_INDEXER.get():
+        return True
     if is_hcu() and torch.cuda.is_available():
         arch = torch.cuda.get_device_properties(0).gcnArchName.split(":")[0]
         if arch == "gfx938":
@@ -454,8 +458,8 @@ def consume_prefill_candidate_sparse(
         return False
     if not 0 < indexer.n_local_heads <= 32 or indexer.n_local_heads % 4:
         return False
-    native_int8 = envs.SGLANG_DSV41_HCU_INT8_INDEXER.get()
-    if native_int8 and indexer.n_local_heads not in (16, 32):
+    native_8bit = native_indexer_enabled()
+    if native_8bit and indexer.n_local_heads not in (16, 32):
         return False
     width = indexer.candidate_topk_blocks
     if width <= 0 or width % 4 or width > 4096:
@@ -491,7 +495,7 @@ def consume_prefill_candidate_sparse(
     k_cache = pool.get_index_k_with_scale_buffer(layer_id)
     if k_cache is None:
         return False
-    k_cache = k_cache.view(k_cache.shape[0], page_size, 1, 132 if native_int8 else 68)
+    k_cache = k_cache.view(k_cache.shape[0], page_size, 1, 132 if native_8bit else 68)
     fused_consumer = _lightop_fused_consumer(x)
     retained = getattr(candidate_metadata, "request_block_ids", None)
     if (
@@ -533,10 +537,16 @@ def consume_prefill_candidate_sparse(
             out_page_indices=page_indices,
             out_raw_indices=raw_indices,
             budget_bytes=budget_bytes,
-            **({"native_int8": True} if native_int8 else {}),
+            **(
+                {"native_fp8": True}
+                if envs.SGLANG_DSV41_HCU_FP8_INDEXER.get()
+                else {"native_int8": True}
+                if native_8bit
+                else {}
+            ),
         )
         return True
-    if native_int8:
+    if native_8bit:
         # Let the direct INT8 dense/chunked route handle unsupported sparse geometry.
         return False
     # The original adapter needs -1 for skipped requests and output padding.
