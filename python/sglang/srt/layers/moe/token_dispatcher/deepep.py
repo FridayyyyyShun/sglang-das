@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import inspect
+import json
 import logging
 import os
 from contextlib import nullcontext
@@ -105,6 +106,74 @@ use_groupgemm = get_bool_env_var("SGLANG_GROUPGEMM", default="true")
 
 logger = logging.getLogger(__name__)
 
+
+_DEEPEP_LL_TRACE = os.getenv("SGLANG_DEEPEP_LL_TRACE", "0") == "1"
+_DEEPEP_LL_TRACE_MAX = max(1, int(os.getenv("SGLANG_DEEPEP_LL_TRACE_MAX", "128")))
+_DEEPEP_LL_TRACE_RANK = int(os.getenv("SGLANG_DEEPEP_LL_TRACE_RANK", "-1"))
+_DEEPEP_LL_TRACE_SEEN = set()
+_DEEPEP_LL_TRACE_SIGNATURES = {}
+
+
+def _deepep_ll_trace_value(value):
+    if isinstance(value, torch.Tensor):
+        return {
+            "shape": list(value.shape),
+            "dtype": str(value.dtype),
+            "stride": list(value.stride()),
+            "contiguous": value.is_contiguous(),
+            "device": str(value.device),
+        }
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, (tuple, list)):
+        return [_deepep_ll_trace_value(v) for v in value]
+    if isinstance(value, dict):
+        return {str(k): _deepep_ll_trace_value(v) for k, v in value.items()}
+    return {"type": type(value).__name__}
+
+
+def _trace_deepep_ll_call(fn, *args, **kwargs):
+    if not _DEEPEP_LL_TRACE:
+        return fn(*args, **kwargs)
+    global_rank = dist.get_rank() if dist.is_initialized() else -1
+    if _DEEPEP_LL_TRACE_RANK >= 0 and global_rank != _DEEPEP_LL_TRACE_RANK:
+        return fn(*args, **kwargs)
+    if len(_DEEPEP_LL_TRACE_SEEN) >= _DEEPEP_LL_TRACE_MAX:
+        return fn(*args, **kwargs)
+    signature_key = getattr(fn, "__func__", fn)
+    signature = _DEEPEP_LL_TRACE_SIGNATURES.get(signature_key)
+    if signature is None:
+        signature = inspect.signature(fn)
+        _DEEPEP_LL_TRACE_SIGNATURES[signature_key] = signature
+    bound = signature.bind(*args, **kwargs)
+    bound.apply_defaults()
+    buffer = fn.__self__
+    record = {
+        "op": fn.__name__,
+        "global_rank": global_rank,
+        "ep_rank": buffer.rank,
+        "ep_size": buffer.group_size,
+        "capture": torch.cuda.is_current_stream_capturing(),
+        "stream": int(torch.cuda.current_stream().cuda_stream),
+        "buffer": {
+            "num_nvl_bytes": buffer.num_nvl_bytes,
+            "num_rdma_bytes": buffer.num_rdma_bytes,
+            "low_latency_mode": buffer.low_latency_mode,
+        },
+        "arguments": {
+            name: _deepep_ll_trace_value(value)
+            for name, value in bound.arguments.items()
+        },
+    }
+    key = json.dumps(record, sort_keys=True)
+    if key not in _DEEPEP_LL_TRACE_SEEN:
+        _DEEPEP_LL_TRACE_SEEN.add(key)
+        record["sglang_file"] = __file__
+        record["deepep_file"] = inspect.getfile(signature_key)
+        print("DEEPEP_LL_ARGS " + json.dumps(record, sort_keys=True), flush=True)
+    return fn(*args, **kwargs)
+
+
 _NVSHMEM_QP_DEPTH_DEFAULT = 1024
 
 
@@ -158,7 +227,8 @@ def _low_latency_dispatch_compat(
         # Vendor quant types: 0=unquantized, 2=FP8 E4M3, 3=FP8 UE8M0.
         quant_type = 3 if use_ue8m0 else (2 if use_fp8 else 0)
         quant_group_size = 128 if use_ue8m0 else 0
-        return buffer.low_latency_dispatch(
+        return _trace_deepep_ll_call(
+            buffer.low_latency_dispatch,
             x=hidden_states,
             topk_idx=topk_ids,
             topk_weight=topk_weights,
@@ -171,7 +241,8 @@ def _low_latency_dispatch_compat(
             return_recv_hook=return_recv_hook,
         )
 
-    return buffer.low_latency_dispatch(
+    return _trace_deepep_ll_call(
+        buffer.low_latency_dispatch,
         hidden_states,
         topk_ids,
         num_max_dispatch_tokens_per_rank,
@@ -1272,7 +1343,8 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
         ):
             if _is_hcu and self.quant_config.get("hcu_w4a8_int8_dispatch", False):
                 packed_recv_hidden, self.packed_recv_count, self.handle, event, hook = (
-                    buffer.low_latency_dispatch(
+                    _trace_deepep_ll_call(
+                        buffer.low_latency_dispatch,
                         hidden_states,
                         topk_ids,
                         topk_weights,
@@ -1286,7 +1358,8 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
                 )
             elif _use_fp8_w8a8_moe and not preserve_input_dtype:
                 packed_recv_hidden, self.packed_recv_count, self.handle, event, hook = (
-                    buffer.low_latency_dispatch(
+                    _trace_deepep_ll_call(
+                        buffer.low_latency_dispatch,
                         hidden_states,
                         topk_ids,
                         topk_weights,
@@ -1305,7 +1378,8 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
                 or _use_marlin_w4a16_moe
             ):
                 packed_recv_hidden, self.packed_recv_count, self.handle, event, hook = (
-                    buffer.low_latency_dispatch(
+                    _trace_deepep_ll_call(
+                        buffer.low_latency_dispatch,
                         hidden_states,
                         topk_ids,
                         topk_weights,
@@ -1319,7 +1393,8 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
                 )
             else:
                 packed_recv_hidden, self.packed_recv_count, self.handle, event, hook = (
-                    buffer.low_latency_dispatch(
+                    _trace_deepep_ll_call(
+                        buffer.low_latency_dispatch,
                         hidden_states,
                         topk_ids,
                         topk_weights,
@@ -1444,7 +1519,8 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
         with ctx:
             _deepep_precompile_tp_barrier()
             if use_groupgemm:
-                combined_hidden_states, event, hook = buffer.low_latency_combine(
+                combined_hidden_states, event, hook = _trace_deepep_ll_call(
+                    buffer.low_latency_combine,
                     x=hidden_states,
                     topk_idx=topk_ids,
                     topk_weights=topk_weights,
@@ -1455,7 +1531,8 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
                     **overlap_args_dict,
                 )
             else:
-                combined_hidden_states, event, hook = buffer.low_latency_combine(
+                combined_hidden_states, event, hook = _trace_deepep_ll_call(
+                    buffer.low_latency_combine,
                     x=hidden_states,
                     topk_idx=topk_ids,
                     topk_weights=topk_weights,
