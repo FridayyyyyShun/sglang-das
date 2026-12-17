@@ -369,12 +369,8 @@ class HashTopK(nn.Module):
         ) and not num_fused_shared_experts:
             from sglang.srt.eplb.near_dispatch import redistribute
 
-            counts = (
-                recorder.get_current_pass_count_buffer(
-                    expert_location_dispatch_info.layer_id
-                )
-                if use_quota
-                else None
+            counts = recorder.get_current_pass_count_buffer(
+                expert_location_dispatch_info.layer_id
             )
             recorded = redistribute(
                 topk_ids, num_token_non_padded, expert_location_dispatch_info, counts

@@ -291,9 +291,26 @@ class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
         self._on_hook("on_select_experts", topk_ids=topk_ids)
 
     def get_current_pass_count_buffer(self, layer_idx: int):
-        if not self._recording or not self._record_current_pass:
+        if self._disable_all:
             return None
-        gatherer = self._single_pass_gatherers.get(_SINGLE_PASS_GATHERER_KEY_PRIMARY)
+        if not (self._recording and self._record_current_pass):
+            # Graph capture may occur outside with_forward_pass(). The ordinary
+            # hook would still be captured, but it sees padded IDs before MegaMoE
+            # invalidates them. Capture the valid-row-aware histogram instead.
+            metadata = self._expert_location_metadata
+            if not (
+                getattr(metadata, "near_hot_slots", 0)
+                or getattr(metadata, "replica_plan", None) is not None
+            ):
+                return None
+            if megamoe_prefill_only_recorder_enabled() and not self._record_current_pass:
+                return None
+            if not torch.get_device_module().is_current_stream_capturing():
+                return None
+        key = self._accumulator.get_single_pass_gatherer_key(
+            self._current_debug_name.value
+        )
+        gatherer = self._single_pass_gatherers.get(key)
         if not isinstance(gatherer, _SelectExpertsSinglePassGatherer):
             return None
         return gatherer._data[layer_idx]

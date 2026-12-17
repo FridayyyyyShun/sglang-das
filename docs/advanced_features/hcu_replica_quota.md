@@ -66,3 +66,16 @@ latency on representative traffic. For correctness, compare logical IDs
 elementwise and run the model with identical weights, scales and inputs.
 See `test/manual/ep/test_replica_quota.py` for CPU-reference comparisons
 and graph replay checks on a single device.
+
+## Captured per-pass counters
+
+For supported Top-6 shapes, both Near and replica quotas use the active
+row count for fused per-pass histograms during graph replay, including
+graphs captured outside a recording window. This matches the MegaMoE
+preprocess mask. With 192 rows per source, Top-6 and 40 layers, 8 full
+source ranks contribute 368640 pairs per pass. Each missing row removes
+240 pairs. A graph of the same shape can therefore have different totals.
+Other dispatch policies or fallback shapes may count padded IDs in the
+ordinary hook. Compare counters on a matched set of active rows. Keep
+the same placement throughout a per-pass dump and align all files by
+global source rank and forward pass ID.

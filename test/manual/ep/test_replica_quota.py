@@ -203,3 +203,47 @@ def test_irregular_copy_counts():
         assert redistribute_replicas(ids, None, info, counts)
         assert torch.equal(ids.cpu().long(), expected)
         assert torch.equal(counts.cpu().long(), c)
+
+
+@pytest.mark.parametrize("policy", ["quota", "near", "static"])
+def test_capture_count_buffer(monkeypatch, policy):
+    from sglang.srt.eplb import expert_distribution as dist
+
+    obj = object.__new__(dist._ExpertDistributionRecorderReal)
+    obj._expert_location_metadata = SimpleNamespace(
+        replica_plan=object() if policy == "quota" else None,
+        near_hot_slots=int(policy == "near"),
+    )
+    obj._current_debug_name = SimpleNamespace(value="unit")
+    obj._accumulator = SimpleNamespace(get_single_pass_gatherer_key=lambda name: name)
+    gatherer = object.__new__(dist._SelectExpertsSinglePassGatherer)
+    gatherer._data = torch.arange(12).reshape(3, 4)
+    obj._single_pass_gatherers = {"unit": gatherer}
+    obj._disable_all = obj._recording = obj._record_current_pass = False
+    capturing = prefill_only = False
+    monkeypatch.setattr(
+        torch,
+        "get_device_module",
+        lambda: SimpleNamespace(is_current_stream_capturing=lambda: capturing),
+    )
+    monkeypatch.setattr(
+        dist, "megamoe_prefill_only_recorder_enabled", lambda: prefill_only
+    )
+    assert obj.get_current_pass_count_buffer(1) is None
+    capturing = True
+    for obj._recording in (False, True):
+        buf = obj.get_current_pass_count_buffer(1)
+        if policy == "static":
+            assert buf is None
+        else:
+            assert buf.data_ptr() == gatherer._data[1].data_ptr()
+    prefill_only = True
+    assert obj.get_current_pass_count_buffer(1) is None
+    obj._record_current_pass = True
+    assert (
+        obj.get_current_pass_count_buffer(1).data_ptr() == gatherer._data[1].data_ptr()
+    )
+    with obj.disable_this_region():
+        assert obj.get_current_pass_count_buffer(1) is None
+    obj._single_pass_gatherers["unit"] = None
+    assert obj.get_current_pass_count_buffer(1) is None
