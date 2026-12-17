@@ -60,7 +60,10 @@ def _near_uses_fabric() -> bool:
 def _prefer_same_node_experts() -> bool:
     if os.environ.get("ROCSHMEM_IPC_MNVL") == "1":
         return False
-    if get_exec().moe.ep_static_dispatch_policy == "near" and _near_uses_fabric():
+    if (
+        get_exec().moe.ep_static_dispatch_policy in ("near", "replica_quota")
+        and _near_uses_fabric()
+    ):
         return False
     from sglang.srt.elastic_ep.elastic_ep import elastic_expanded_world_enabled
 
@@ -122,6 +125,7 @@ class ExpertLocationMetadata:
     logical_to_rank_dispatch_physical_map: Optional[torch.Tensor]
     near_hot_slots: int = 0
     near_group_size: int = 0
+    replica_plan: Optional[torch.Tensor] = None
 
     # -------------------------------- properties ------------------------------------
 
@@ -212,14 +216,14 @@ class ExpertLocationMetadata:
                     model_config_for_expert_location.num_logical_experts,
                 )
             assert physical_to_logical_map.shape[-1] == common["num_physical_experts"]
-        if get_exec().moe.ep_static_dispatch_policy == "near":
+        if get_exec().moe.ep_static_dispatch_policy in ("near", "replica_quota"):
             expected = (
                 model_config_for_expert_location.num_layers,
                 common["num_physical_experts"],
             )
             if tuple(physical_to_logical_map.shape) != expected:
                 raise ValueError(
-                    f"near layout must have shape {expected}, got "
+                    f"{get_exec().moe.ep_static_dispatch_policy} layout must have shape {expected}, got "
                     f"{tuple(physical_to_logical_map.shape)}. Check "
                     "--ep-num-redundant-experts and --init-expert-location."
                 )
@@ -319,10 +323,11 @@ class ExpertLocationMetadata:
         else:
             if (
                 num_physical_experts % ep_size
-                and get_exec().moe.ep_static_dispatch_policy == "near"
+                and get_exec().moe.ep_static_dispatch_policy
+                in ("near", "replica_quota")
             ):
                 raise ValueError(
-                    "near requires the total number of physical experts "
+                    f"{get_exec().moe.ep_static_dispatch_policy} requires the total number of physical experts "
                     f"({num_physical_experts}) to be divisible by EP{ep_size}. "
                     "Check --ep-num-redundant-experts."
                 )
@@ -360,7 +365,33 @@ class ExpertLocationMetadata:
         cpu_map = physical_to_logical_map.cpu()
         hot = 0
         group_size = 0
-        if get_exec().moe.ep_static_dispatch_policy == "near":
+        replica_plan = None
+        if get_exec().moe.ep_static_dispatch_policy == "replica_quota":
+            from sglang.srt.eplb.replica_quota import make_replica_plan
+
+            if get_parallel().nnodes > 1 and not _near_uses_fabric():
+                raise ValueError(
+                    "Multi-node replica_quota requires a flat MegaMoE fabric peer group."
+                )
+            group_size = ep_size
+            replica_plan = make_replica_plan(
+                cpu_map,
+                ep_size,
+                logical_to_all_physical_map.shape[1],
+                (
+                    moe_ep_rank
+                    if moe_ep_rank is not None
+                    else torch.distributed.get_rank() % ep_size
+                ),
+                physical_to_logical_map.device,
+            )
+            logger.info(
+                "replica_quota: flat group EP=%d, slots=%d, nodes=%d",
+                ep_size,
+                num_physical_experts,
+                get_parallel().nnodes,
+            )
+        elif get_exec().moe.ep_static_dispatch_policy == "near":
             hot = _near_hot_slots(
                 cpu_map, ep_size, logical_to_all_physical_map.shape[1]
             )
@@ -379,6 +410,7 @@ class ExpertLocationMetadata:
         return ExpertLocationMetadata(
             physical_to_logical_map=physical_to_logical_map,
             physical_to_logical_map_cpu=cpu_map,
+            replica_plan=replica_plan,
             near_hot_slots=hot,
             near_group_size=group_size,
             logical_to_all_physical_map=logical_to_all_physical_map_padded,
@@ -416,6 +448,7 @@ class ExpertLocationMetadata:
             assert getattr(self, field) == getattr(other, field)
 
         for field in [
+            "replica_plan",
             "physical_to_logical_map",
             "physical_to_logical_map_cpu",
             "logical_to_all_physical_map",
@@ -722,7 +755,7 @@ def compute_logical_to_rank_dispatch_physical_map(
 
     r = random.Random(seed)
     dispatch_policy = get_exec().moe.ep_static_dispatch_policy
-    if dispatch_policy not in ("nearest", "locality_fair", "near"):
+    if dispatch_policy not in ("nearest", "locality_fair", "near", "replica_quota"):
         raise ValueError(f"Unknown static expert dispatch policy: {dispatch_policy}")
 
     device = logical_to_all_physical_map.device
@@ -751,7 +784,7 @@ def compute_logical_to_rank_dispatch_physical_map(
                 logical_to_all_physical_map, layer_id, logical_expert_id
             )
 
-            if dispatch_policy in ("locality_fair", "near"):
+            if dispatch_policy in ("locality_fair", "near", "replica_quota"):
                 choices = _assign_locality_fair_experts(
                     candidate_physical_expert_ids=candidate_physical_expert_ids,
                     ep_size=ep_size,

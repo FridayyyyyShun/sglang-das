@@ -3261,7 +3261,10 @@ def _post_process_topk_ids(
         if expert_location_dispatch_info is not None
         else None
     )
-    near_hot_slots = getattr(expert_location_dispatch_info, "near_hot_slots", 0)
+    balance_replicas = (
+        getattr(expert_location_dispatch_info, "near_hot_slots", 0)
+        or getattr(expert_location_dispatch_info, "replica_plan", None) is not None
+    )
     if dispatch_algorithm in ("lp", "load_aware"):
         from sglang.srt.eplb.lplb_solver import get_global_lplb_solver
 
@@ -3374,7 +3377,7 @@ def _post_process_topk_ids(
                 _fold_pad_into_append and not use_per_rank_shared_slots
             )
         use_mega_eplb_load_record = (
-            not near_hot_slots
+            not balance_replicas
             and envs.SGLANG_AITER_MEGA_EPLB_PREFILL_ONLY.get()
             and envs.SGLANG_AITER_MEGA_EPLB_FUSED_MAP_RECORD.get()
             and envs.SGLANG_AITER_MEGA_RANK_SYNC.get()
@@ -3559,7 +3562,7 @@ def _post_process_topk_ids(
         _zero_topk_weights_padded_region(topk_weights, num_token_non_padded)
 
     # Select replicas only after physical remapping and before recording IDs.
-    if near_hot_slots and not num_fused_shared_experts:
+    if balance_replicas and not num_fused_shared_experts:
         from sglang.srt.eplb.near_dispatch import redistribute
 
         recorder = get_global_expert_distribution_recorder()

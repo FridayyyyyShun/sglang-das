@@ -359,18 +359,30 @@ class HashTopK(nn.Module):
             _mask_topk_ids_padded_region(topk_ids, num_token_non_padded)
             if recorder_topk_ids is not None:
                 _mask_topk_ids_padded_region(recorder_topk_ids, num_token_non_padded)
+        recorder = get_global_expert_distribution_recorder()
+        recorded = False
+        use_quota = (
+            getattr(expert_location_dispatch_info, "replica_plan", None) is not None
+        )
         if (
-            getattr(expert_location_dispatch_info, "near_hot_slots", 0)
-            and not num_fused_shared_experts
-        ):
+            use_quota or getattr(expert_location_dispatch_info, "near_hot_slots", 0)
+        ) and not num_fused_shared_experts:
             from sglang.srt.eplb.near_dispatch import redistribute
 
-            redistribute(topk_ids, num_token_non_padded, expert_location_dispatch_info)
-        if recorder_topk_ids is None:
-            recorder_topk_ids = topk_ids
-        get_global_expert_distribution_recorder().on_select_experts(
-            topk_ids=recorder_topk_ids
-        )
+            counts = (
+                recorder.get_current_pass_count_buffer(
+                    expert_location_dispatch_info.layer_id
+                )
+                if use_quota
+                else None
+            )
+            recorded = redistribute(
+                topk_ids, num_token_non_padded, expert_location_dispatch_info, counts
+            )
+        if not recorded:
+            if recorder_topk_ids is None:
+                recorder_topk_ids = topk_ids
+            recorder.on_select_experts(topk_ids=recorder_topk_ids)
         topk_output = StandardTopKOutput(
             topk_weights=topk_weights, topk_ids=topk_ids, router_logits=router_logits
         )

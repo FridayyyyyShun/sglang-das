@@ -41,6 +41,7 @@ class ExpertLocationDispatchInfo:
     source_rank: int = 0
     near_hot_slots: int = 0
     near_group_size: int = 0
+    replica_plan: Optional[torch.Tensor] = None
 
     @classmethod
     def init_new(cls, layer_id: int):
@@ -54,6 +55,11 @@ class ExpertLocationDispatchInfo:
         return cls(
             ep_dispatch_algorithm=ep_dispatch_algorithm,
             layer_id=layer_id,
+            replica_plan=(
+                expert_location_metadata.replica_plan[layer_id]
+                if getattr(expert_location_metadata, "replica_plan", None) is not None
+                else None
+            ),
             source_rank=get_parallel().moe_ep_rank,
             rank_invariant=get_exec().moe.moe_a2a_backend == "none",
             partial_logical_to_rank_dispatch_physical_map=(

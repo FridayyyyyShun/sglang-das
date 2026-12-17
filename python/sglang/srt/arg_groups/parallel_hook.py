@@ -752,9 +752,14 @@ def handle_elastic_ep(server_args: Any):
 
 def handle_eplb_and_dispatch(server_args: Any):
     cfg = resolving_view(server_args)
-    if cfg.ep_static_dispatch_policy not in ("nearest", "locality_fair", "near"):
+    if cfg.ep_static_dispatch_policy not in (
+        "nearest",
+        "locality_fair",
+        "near",
+        "replica_quota",
+    ):
         raise ValueError(
-            "--ep-static-dispatch-policy must be 'nearest', 'locality_fair' or 'near'."
+            "--ep-static-dispatch-policy must be 'nearest', 'locality_fair', 'near' or 'replica_quota'."
         )
 
     if cfg.enable_eplb and (cfg.expert_distribution_recorder_mode is None):
@@ -790,6 +795,26 @@ def handle_eplb_and_dispatch(server_args: Any):
             f"--ep-static-dispatch-policy {cfg.ep_static_dispatch_policy} "
             "requires --ep-dispatch-algorithm static."
         )
+
+    if cfg.ep_static_dispatch_policy == "replica_quota":
+        resolved = resolved_view(server_args)
+        if (
+            cfg.enable_eplb
+            or cfg.init_expert_location == "trivial"
+            or not 1 <= cfg.ep_num_redundant_experts <= 96
+        ):
+            raise ValueError(
+                "replica_quota requires a fixed --init-expert-location, 1 to 96 "
+                "redundant experts and --enable-eplb disabled."
+            )
+        if not is_hcu() or resolved.moe_a2a_backend != "megamoe":
+            raise ValueError("replica_quota requires HCU MegaMoE.")
+        if (
+            resolved.ep_size not in NEAR_EP_SIZES
+            or cfg.nnodes <= 0
+            or resolved.ep_size % cfg.nnodes
+        ):
+            raise ValueError("replica_quota requires EP8/16/32 and evenly sized nodes.")
 
     if cfg.ep_static_dispatch_policy == "near":
         resolved = resolved_view(server_args)

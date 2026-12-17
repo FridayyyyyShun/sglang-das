@@ -89,6 +89,11 @@ def redistribute(
     counts: Optional[torch.Tensor] = None,
 ) -> bool:
     """Remap physical IDs in place. True means that counts were already recorded."""
+    if getattr(info, "replica_plan", None) is not None:
+        from sglang.srt.eplb.replica_quota import redistribute_replicas
+
+        return redistribute_replicas(ids, valid_rows, info, counts)
+
     # Keep the static assignment for drafts, large prefill batches and empty ranks.
     if (
         not info.near_hot_slots
