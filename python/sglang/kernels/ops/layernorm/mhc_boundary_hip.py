@@ -31,6 +31,27 @@ _HC_BOUNDARY_NUM_STAGES = 1
 _HC_BOUNDARY_HCU_BLOCK32 = is_hcu() and envs.SGLANG_HCU_DSV41_MHC_BLOCK32.get()
 # the reduce + sinkhorn row uses the norm kernel's warp count whether hosted there or launched alone
 _HC_SINKHORN_NUM_WARPS = 4
+_HC_BOUNDARY_LIGHTOP_WAVE4 = (
+    _HC_BOUNDARY_HCU_BLOCK32 and envs.SGLANG_HCU_LIGHTOP_MHC_BOUNDARY.get() == 4
+)
+
+
+@cache_once
+def _hc_boundary_wave4_op():
+    import warnings
+
+    try:
+        from lightop import op
+
+        # Older wheels expose a different entry point for the 1/2-wave kernel.
+        return op.hc_boundary_partial_wave4_out
+    except (ImportError, AttributeError) as exc:
+        warnings.warn(
+            f"LightOp mHC 4-wave kernel unavailable, using Triton ({exc}).",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return None
 
 
 @triton.jit
@@ -655,6 +676,28 @@ def rmsnorm_per_token_int8_with_sinkhorn(
     return (q, scale), out_norm
 
 
+_LIGHTOP_RMS_INT8_SINKHORN = (
+    is_hcu() and envs.SGLANG_HCU_LIGHTOP_RMS_INT8_SINKHORN.get()
+)
+
+
+@cache_once
+def _lightop_rms_int8_sinkhorn_op():
+    try:
+        from lightop import op
+
+        return op.rmsnorm_int8_sinkhorn_out
+    except (ImportError, AttributeError) as exc:
+        import warnings
+
+        warnings.warn(
+            f"LightOp RMSNorm INT8 Sinkhorn unavailable, using Triton ({exc}).",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return None
+
+
 def _rmsnorm_per_token_quant_with_sinkhorn(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -679,6 +722,43 @@ def _rmsnorm_per_token_quant_with_sinkhorn(
     out_scale = torch.empty((M, 1), dtype=torch.float32, device=dev)
     if M == 0:
         return out_q, out_scale, out_norm
+    if (
+        _LIGHTOP_RMS_INT8_SINKHORN
+        and not coefficients.materialized
+        and 6 <= M <= 192  # DSPARK VERIFY, local BS 1..32
+        and M % 6 == 0
+        and K == 5120
+        and q_dtype == torch.int8
+        and q_max == 127.0
+        and x.dtype == torch.bfloat16
+        and x.device.type == "cuda"
+        and coefficients.k == 20480
+        and coefficients.hc_mult == 4
+        and coefficients.mix == 24
+        and coefficients.num_slices == 80
+        and coefficients.sinkhorn_iters == 20
+    ):
+        op = _lightop_rms_int8_sinkhorn_op()
+        # A false return means no launch. Never retry an execution failure.
+        if op is not None and op(
+            x,
+            weight,
+            coefficients.part_mix,
+            coefficients.part_sq,
+            coefficients.hc_scale,
+            coefficients.hc_base,
+            out_norm,
+            out_q,
+            out_scale,
+            coefficients._pre,
+            coefficients._post,
+            coefficients._comb,
+            eps,
+            coefficients.rms_eps,
+            coefficients.hc_eps,
+        ):
+            coefficients.materialized = True
+            return out_q, out_scale, out_norm
     m = 0 if coefficients.materialized else M
     coefficients.materialized = True
     CHUNK = rmsnorm_row_chunk(K)
@@ -905,6 +985,31 @@ def _hc_boundary_partials(
         return part_mix, part_sq
     if prefill is None:
         prefill = _hc_boundary_use_prefill(m, has_post, has_combine, x)
+    if (
+        _HC_BOUNDARY_LIGHTOP_WAVE4
+        and not prefill
+        and 6 <= m <= 192
+        and m % 6 == 0
+        and (h, hc_mult, mix) == (5120, 4, 24)
+        and residual.dtype == torch.bfloat16
+        and dev.type == "cuda"
+    ):
+        # The native guard checks device, layout, alignment and output buffers.
+        # A false result is a pre-launch fallback. Propagate launch errors.
+        op = _hc_boundary_wave4_op()
+        if op is not None and op(
+            x,
+            residual,
+            post_in,
+            comb_in,
+            pre_prev,
+            hc_fn,
+            residual_out,
+            y,
+            part_mix,
+            part_sq,
+        ):
+            return part_mix, part_sq
     placeholder = part_sq
     if prefill:
         mod = _hc_boundary_prefill_module()

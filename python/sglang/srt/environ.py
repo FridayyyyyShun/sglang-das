@@ -1165,6 +1165,10 @@ class Envs:
     SGLANG_HCU_FUSED_MHC_BOUNDARY = EnvBool(False)
     # Use block32 mHC scheduling for qualified gfx936 shapes without extra padding.
     SGLANG_HCU_DSV41_MHC_BLOCK32 = EnvBool(True)
+    # gfx938 DSPARK VERIFY, 6 rows per local request, BS 1..32.
+    # Wave4 requires BLOCK32. The INT8 Sinkhorn switch is independent.
+    SGLANG_HCU_LIGHTOP_MHC_BOUNDARY = EnvInt(0)
+    SGLANG_HCU_LIGHTOP_RMS_INT8_SINKHORN = EnvBool(False)
     SGLANG_USE_LIGHTOP_MOE_SUM_MUL_ADD = EnvBool(False)
     SGLANG_USE_OPT_CAT = EnvBool(False)
     SGLANG_USE_FUSED_MLA_CAT = EnvBool(False)
